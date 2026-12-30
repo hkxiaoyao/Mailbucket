@@ -39,7 +39,7 @@ func auditAction(pattern string, b map[string]any) string {
 		return "key.update"
 	case "DELETE /api/keys/{kid}":
 		return "key.delete"
-	case "POST /v1/accounts", "POST /v1/accounts/wildcard":
+	case "POST /v1/accounts", "POST /v1/accounts/wildcard", "POST /v1/accounts/batch":
 		return "token.issue"
 	case "POST /v1/token":
 		return "token.refresh"

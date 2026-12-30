@@ -445,6 +445,7 @@ func (a *App) finishDelete(d registrations, addr string) error {
 	if e = a.markMailboxDeleted(addr); e != nil {
 		return e
 	}
+	a.deleteAddressMeta(addr)
 	delete(d.Addresses, addr)
 	delete(d.Deleting, addr)
 	return a.saveAddresses(d)
@@ -458,164 +459,14 @@ func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	var b map[string]any
 	_ = decodeJSONBody(r.Body, &b)
-	now := a.now().UTC()
-	ttl := int64(3600)
-	if v, ok := b["ttlSeconds"]; ok {
-		n, ok := v.(json.Number)
-		var err error
-		ttl, err = n.Int64()
-		if !ok || err != nil || ttl <= 0 || ttl > 86400 {
-			deny(w, 400)
-			return
+	data, createErr := a.createSingleAccount(r, ctx, meta, b, r.Pattern == "POST /v1/accounts/wildcard")
+	if createErr != nil {
+		if createErr.status == http.StatusTooManyRequests {
+			problem(w, http.StatusTooManyRequests, createErr.code, createErr.message)
+		} else {
+			v1Error(w, createErr.status, createErr.message, createErr.code)
 		}
-	}
-	c := claims{V: 1, Version: 1, Iat: now.Unix(), Exp: now.Unix() + ttl, Issuer: ctx.actor(), Scopes: []string{"read"}}
-	if v, ok := b["scopes"]; ok {
-		xs, yes := v.([]any)
-		c.Scopes = stringSlice(v)
-		if !yes || len(xs) != len(c.Scopes) {
-			deny(w, 400)
-			return
-		}
-	}
-	if !ctx.master {
-		c.Version = ctx.item.Version
-		if end := ctx.item.ExpiresAt; end != nil && int64(*end) < c.Exp {
-			c.Exp = int64(*end)
-		}
-	}
-	lower := func(k string) string { return strings.ToLower(text(b[k])) }
-	l, d, sub := lower("localPart"), lower("domain"), lower("subdomain")
-	platformRaw := ""
-	if v, ok := b["platform"]; ok && v != nil {
-		s, ok := v.(string)
-		if !ok {
-			v1Error(w, 400, "invalid platform", "bad_platform")
-			return
-		}
-		platformRaw = strings.TrimSpace(s)
-	}
-	platform := ""
-	if platformRaw != "" {
-		var ok bool
-		platform, ok = normalizePlatformName(platformRaw)
-		if !ok {
-			v1Error(w, 400, "invalid platform", "bad_platform")
-			return
-		}
-	}
-	strategy := ""
-	if v, ok := b["strategy"]; ok && v != nil {
-		s, ok := v.(string)
-		if !ok {
-			v1Error(w, 400, "invalid strategy", "bad_strategy")
-			return
-		}
-		strategy = strings.ToLower(strings.TrimSpace(s))
-		if strategy != "" && strategy != "least_used" && strategy != "round_robin" && strategy != "random" {
-			v1Error(w, 400, "invalid strategy", "bad_strategy")
-			return
-		}
-	}
-	if sub != "" && lower("subdomainLabel") != "" && sub != lower("subdomainLabel") {
-		deny(w, 400)
 		return
 	}
-	if sub == "" {
-		sub = lower("subdomainLabel")
-	}
-	legacy := lower("address")
-	if legacy != "" {
-		part, domain, full := strings.Cut(legacy, "@")
-		if l != "" && l != part || full && (canonical(legacy) == "" || d != "" && domain != d || sub != "") {
-			deny(w, 400)
-			return
-		}
-		if full && r.Pattern == "POST /v1/accounts/wildcard" {
-			deny(w, 400)
-			return
-		}
-		l = part
-		if full {
-			d = domain
-		}
-	}
-	selection := map[string]any{"strategy": "explicit", "candidates": 1}
-	if platform != "" {
-		selection["platform"] = platform
-	}
-	if d == "" {
-		active, health, err := a.activeDomains()
-		if err != nil {
-			unavailable(w)
-			return
-		}
-		active = filterDomains(active, ctx.item)
-		wantWild := sub != "" || r.Pattern == "POST /v1/accounts/wildcard"
-		effStrategy := strategy
-		if effStrategy == "" {
-			effStrategy = "least_used"
-		}
-		picked, candidates, errCode, errMsg := a.selectDomain(meta, active, health, wantWild, platform, effStrategy)
-		if errCode != "" {
-			v1Error(w, 400, errMsg, errCode)
-			return
-		}
-		d = picked
-		selection = map[string]any{
-			"strategy":        effStrategy,
-			"candidates":      candidates,
-			"selected_domain": picked,
-		}
-		if platform != "" {
-			selection["platform"] = platform
-		}
-	} else {
-		selection["selected_domain"] = d
-	}
-	if l == "" {
-		l = randomString(10)
-	}
-	if !localPartRE.MatchString(l) {
-		v1Error(w, 400, "invalid localPart", "bad_local")
-		return
-	}
-	if sub == "" && r.Pattern == "POST /v1/accounts/wildcard" {
-		sub = randomString(6)
-	}
-	mode := "fixed"
-	if sub != "" {
-		if !labelsValid(sub) {
-			v1Error(w, 400, "invalid subdomain", "bad_subdomain")
-			return
-		}
-		d = sub + "." + d
-		mode = "wildcard"
-	}
-	c.Address = canonical(l + "@" + d)
-	c.JTI = randomHex(16)
-	if !c.valid(now.Unix()) {
-		deny(w, 400)
-		return
-	}
-	if q := r.URL.Query().Get("address"); q != "" && q != c.Address {
-		deny(w, 400)
-		return
-	}
-	data, ok := a.register(w, r, c.Address, &c)
-	if !ok {
-		return
-	}
-	a.bumpStat("v1_accounts_created", 1)
-	a.recordDomainAccountCreated(c.Address)
-	_ = a.recordMailboxHistory(c.Address, "api")
-	data["mode"] = mode
-	data["domain"] = d
-	data["subdomain"] = sub
-	data["selection"] = selection
-	data["inboxType"] = "temp"
-	data["source"] = "api"
-	data["isActive"] = true
-	data["createdAt"] = now.Format(time.RFC3339Nano)
-	writeJSON(w, 201, map[string]any{"success": true, "data": data})
+	writeJSON(w, http.StatusCreated, map[string]any{"success": true, "data": data})
 }

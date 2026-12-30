@@ -129,6 +129,7 @@ func (a *App) startJobs() {
 				if a.Flush() != nil {
 					log.Print("counter flush failed")
 				}
+				a.purgeExpiredAddresses()
 			case <-proofTicker.C:
 				a.renewProofs()
 			case <-healthTicker.C:

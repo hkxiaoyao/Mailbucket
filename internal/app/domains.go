@@ -136,6 +136,7 @@ func (a *App) purgeDomain(d string) error {
 		delete(a.watched, addr)
 		a.mu.Unlock()
 		a.clearSeen(addr, "")
+		a.deleteAddressMeta(addr)
 	}
 	q, e := a.readQueue()
 	if e != nil {

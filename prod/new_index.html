@@ -2420,6 +2420,10 @@ button {
             <option value="7">7 天</option>
             <option value="30">30 天</option>
           </select>
+          <input class="input" id="historyTagFilter" placeholder="按标签筛选" style="width:130px" oninput="loadHistory()">
+          <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer" title="仅显示置顶（永不过期）地址">
+            <input id="historyPinnedOnly" type="checkbox" onchange="loadHistory()"> 仅置顶
+          </label>
           <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer" title="跨历史事件搜索">
             <input id="historyIncludeArchived" type="checkbox" onchange="loadHistory()"> 含归档
           </label>
@@ -4483,7 +4487,8 @@ const API_DOCS = [
       ['POST','/v1/token/revoke','撤销令牌','持有者空体自撤，管理员传 jti','主密码或 tmp Token'],
       ['DELETE','/v1/messages','清空','address 为完整邮箱。清空后保留监听和配额','Key 或 delete_message'],
       ['GET', '/v1/domains', '有效域名列表', '返回当前有效域名（停用自动移除）', '无需认证'],
-      ['POST', '/v1/accounts', '创建临时邮箱', '默认根域。ttlSeconds 默认 3600，最多 86400。scopes 默认 read，可加 seen、watch、delete_message 和 delete_account。429 表示限流或 quota_exceeded', 'Key 或 Bearer'],
+      ['POST', '/v1/accounts', '创建临时邮箱', '默认根域。支持 platform/strategy 智能选域与 expires_in/label/tags 保留与标签；ttlSeconds 默认 3600 最多 86400。429 表示限流或 quota_exceeded', 'Key 或 Bearer'],
+      ['POST', '/v1/accounts/batch', '批量创建地址', 'body:{items:[...]}，单次上限 100；逐项返回结果与失败原因', 'Key 或 Bearer'],
       ['POST', '/v1/accounts/wildcard', '泛子域创建', '同 /v1/accounts，自动随机子域', 'Key 或 Bearer'],
       ['GET', '/v1/accounts/me', '当前账户', '仅 tmp Token 可查（Bearer）', '仅 tmp Token'],
       ['POST', '/v1/token', '临时 Token', '换发新 jti，旧令牌失效，权限和绝对到期时间不变', '仅 tmp Token'],
@@ -4615,21 +4620,58 @@ function renderHistoryRows(items, kind) {
     return;
   }
   if (kind === 'mailboxes') {
-    list.innerHTML = items.map(x => `
+    list.innerHTML = items.map(x => {
+      const tags = (x.tags || []).map(t => `<span class="domain-res-tag">${historyEsc(t)}</span>`).join(' ');
+      const expTag = x.never_expire
+        ? '<span class="domain-res-tag ok">置顶 · 永不过期</span>'
+        : (x.expires_at ? `<span class="domain-res-tag warn">过期 ${historyEsc(fmtTime(x.expires_at) || x.expires_at)}</span>` : '<span class="domain-res-tag">全局保留</span>');
+      return `
       <div class="recent-card">
-        <div class="recent-ico">✉</div>
+        <div class="recent-ico">${x.never_expire ? '📌' : '✉'}</div>
         <div class="recent-body">
-          <div class="recent-subj">${historyEsc(x.address)}</div>
+          <div class="recent-subj">${historyEsc(x.address)}${x.label ? ` <span style="color:var(--accent);font-size:12px;font-weight:500">· ${historyEsc(x.label)}</span>` : ''}</div>
           <div class="recent-meta">${historyEsc(x.status || 'active')} · ${historyEsc(x.source || '-')} · 收件 ${x.received_count || 0} 封${x.last_subject ? ' · ' + historyEsc(x.last_subject) : ''}</div>
+          <div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap;align-items:center">${expTag} ${tags}</div>
         </div>
         <div class="recent-right">
+          <button class="btn btn-ghost btn-sm" data-mb-pin="${historyEsc(x.id)}" data-pinned="${!!x.never_expire}">${x.never_expire ? '取消置顶' : '置顶'}</button>
+          <button class="btn btn-ghost btn-sm" data-mb-meta="${historyEsc(x.id)}">标签/备注</button>
           <button class="btn btn-secondary btn-sm" data-mailbox-address="${historyEsc(x.address)}">设为当前</button>
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
     list.querySelectorAll('[data-mailbox-address]').forEach(btn => btn.addEventListener('click', e => {
       e.stopPropagation();
       useHistoryMailbox(btn.dataset.mailboxAddress);
+    }));
+    list.querySelectorAll('[data-mb-pin]').forEach(btn => btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const next = btn.dataset.pinned !== 'true';
+      sessionFetch('/api/history/mailboxes/' + encodeURIComponent(btn.dataset.mbPin), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ never_expire: next })
+      }).then(r => { if (!r.ok) throw Error('操作失败'); toast(next ? '已置顶（永不过期）' : '已取消置顶', 'ok'); loadHistory(); })
+        .catch(err => toast(err.message, 'err'));
+    }));
+    list.querySelectorAll('[data-mb-meta]').forEach(btn => btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      const item = items.find(x => x.id === btn.dataset.mbMeta);
+      if (!item) return;
+      const label = await promptUI({ title: '备注（label）', message: '留空可清除备注（最多 100 字）', value: item.label || '' });
+      if (label === null) return;
+      const rawTags = await promptUI({ title: '标签（tags）', message: '逗号分隔（最多 10 个，每个不超过 24 字）', value: (item.tags || []).join(', ') });
+      if (rawTags === null) return;
+      const tags = rawTags.split(/[,，]+/).map(s => s.trim()).filter(Boolean);
+      sessionFetch('/api/history/mailboxes/' + encodeURIComponent(item.id), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label, tags })
+      }).then(async r => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw Error(d.error || '保存失败');
+        toast('标签与备注已更新', 'ok');
+        loadHistory();
+      }).catch(err => toast(err.message, 'err'));
     }));
     return;
   }
@@ -4674,6 +4716,8 @@ function renderHistoryRows(items, kind) {
 
 function historyDataUrl(kind) {
   const q = encodeURIComponent(($('historySearch')?.value || '').trim());
+  const tag = encodeURIComponent(($('historyTagFilter')?.value || '').trim());
+  const pinned = $('historyPinnedOnly')?.checked ? '&pinned=1' : '';
   const f = $('historyFilter')?.value || '';
   const days = +$('historyWindow')?.value || 0;
   const show = $('historyShowTest')?.checked || f === 'test' ? '&include_test=1' : '';
@@ -4681,7 +4725,7 @@ function historyDataUrl(kind) {
   const arch = $('historyIncludeArchived')?.checked ? '&include_archived=1' : '';
   let since = '';
   if (days) since = '&since=' + encodeURIComponent(new Date(Date.now() - days * 86400000).toISOString());
-  return '/api/history/' + kind + '?q=' + q + (f ? '&classification=' + encodeURIComponent(f) : '') + show + bounce + arch + since;
+  return '/api/history/' + kind + '?q=' + q + (tag ? '&tag=' + tag : '') + pinned + (f ? '&classification=' + encodeURIComponent(f) : '') + show + bounce + arch + since;
 }
 
 async function loadHistory() {

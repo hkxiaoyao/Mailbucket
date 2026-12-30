@@ -35,3 +35,9 @@ export MAILGO_BACKUP_DIR="$PWD/snapshot-before"
 
 - 每个域名的建地址次数、收信次数与最近使用时间持久化在可选文件 `data/domain_stats.json`（权限 `0600`），启动时自动加载，缺失时从零初始化，不影响旧快照或历史数据。
 - 域名不可用平台标记保存在 `domains.json` 的可选字段 `"blocked_platforms": {"example.com": ["chatgpt"]}` 中；旧版本会将其作为未知元数据字段忽略，回退无需手工修改文件。
+
+## 地址级保留策略与标签（`address_meta.json` 与 `mailbox_history.json`）
+
+- 每个地址的备注（`label`）、标签（`tags`）、自定义过期时间（`expires_at`）与永不过期标记（`never_expire`）持久化在可选文件 `data/address_meta.json`（权限 `0600`），并同步镜像至 `mailbox_history.json` 的可选字段。
+- 后台定时清理到期地址时会复用现有删除流程清除上游邮箱、撤销关联 Token 与监听队列；标记为 `never_expire: true`（界面「置顶」）的地址不受全局测试清理和 TTL 淘汰影响。
+- 回退到旧版本时，`address_meta.json` 不会被读取，`mailbox_history.json` 新增的可选字段会被自动忽略，无需人工转换。

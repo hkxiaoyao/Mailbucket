@@ -58,26 +58,30 @@ type historyState struct {
 }
 
 type MailboxHistoryEntry struct {
-	ID             string `json:"id"`
-	Address        string `json:"address"`
-	LocalPart      string `json:"local_part"`
-	Domain         string `json:"domain"`
-	Subdomain      string `json:"subdomain,omitempty"`
-	Mode           string `json:"mode,omitempty"`
-	CreatedAt      string `json:"created_at"`
-	RecordedAt     string `json:"recorded_at"`
-	LastUsedAt     string `json:"last_used_at"`
-	Source         string `json:"source"`
-	Status         string `json:"status"`
-	IsTest         bool   `json:"is_test"`
-	Classification string `json:"classification"`
-	Favorite       bool   `json:"favorite,omitempty"`
-	Archived       bool   `json:"archived,omitempty"`
-	Notes          string `json:"notes,omitempty"`
-	ReceivedCount  int    `json:"received_count"`
-	UnreadCount    int    `json:"unread_count"`
-	LastSubject    string `json:"last_subject,omitempty"`
-	UpdatedAt      string `json:"updated_at"`
+	ID             string   `json:"id"`
+	Address        string   `json:"address"`
+	LocalPart      string   `json:"local_part"`
+	Domain         string   `json:"domain"`
+	Subdomain      string   `json:"subdomain,omitempty"`
+	Mode           string   `json:"mode,omitempty"`
+	CreatedAt      string   `json:"created_at"`
+	RecordedAt     string   `json:"recorded_at"`
+	LastUsedAt     string   `json:"last_used_at"`
+	Source         string   `json:"source"`
+	Status         string   `json:"status"`
+	IsTest         bool     `json:"is_test"`
+	Classification string   `json:"classification"`
+	Favorite       bool     `json:"favorite,omitempty"`
+	Archived       bool     `json:"archived,omitempty"`
+	Notes          string   `json:"notes,omitempty"`
+	Label          string   `json:"label,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	ExpiresAt      string   `json:"expires_at,omitempty"`
+	NeverExpire    bool     `json:"never_expire,omitempty"`
+	ReceivedCount  int      `json:"received_count"`
+	UnreadCount    int      `json:"unread_count"`
+	LastSubject    string   `json:"last_subject,omitempty"`
+	UpdatedAt      string   `json:"updated_at"`
 }
 
 type HistoryEvent struct {
@@ -496,13 +500,28 @@ func (a *App) archiveRawMail(path, eventID string, maxBytes int64) (string, int6
 	return ref, stat.Size(), nil
 }
 
-func pruneHistoryByTTL(events *historyEventsDocument, mailboxes *mailboxHistoryDocument, settings HistorySettings, now time.Time) []string {
+func pruneHistoryByTTL(events *historyEventsDocument, mailboxes *mailboxHistoryDocument, settings HistorySettings, now time.Time, protected map[string]bool) []string {
 	var archives []string
+	never := map[string]bool{}
+	for k, v := range protected {
+		if v {
+			never[k] = true
+		}
+	}
+	for _, entry := range mailboxes.Entries {
+		if entry.NeverExpire {
+			never[entry.Address] = true
+		}
+	}
 	metadataCutoff := now.Add(-time.Duration(settings.MetadataDays) * 24 * time.Hour)
 	sendCutoff := now.Add(-time.Duration(settings.SendDays) * 24 * time.Hour)
 	archiveCutoff := now.Add(-time.Duration(settings.ArchiveDays) * 24 * time.Hour)
 	kept := events.Events[:0]
 	for _, event := range events.Events {
+		if never[event.Address] {
+			kept = append(kept, event)
+			continue
+		}
 		if event.ArchiveRef != "" {
 			archivedAt := parseHistoryTime(event.ArchivedAt)
 			if archivedAt.IsZero() {
@@ -534,6 +553,10 @@ func pruneHistoryByTTL(events *historyEventsDocument, mailboxes *mailboxHistoryD
 	mailboxCutoff := metadataCutoff
 	mbKept := mailboxes.Entries[:0]
 	for _, entry := range mailboxes.Entries {
+		if entry.NeverExpire || never[entry.Address] {
+			mbKept = append(mbKept, entry)
+			continue
+		}
 		when, _ := time.Parse(time.RFC3339Nano, entry.UpdatedAt)
 		if entry.Status == "deleted" && !when.IsZero() && when.Before(mailboxCutoff) {
 			continue
@@ -570,7 +593,8 @@ func (a *App) scanHistory() (historyState, error) {
 	for _, event := range events.Events {
 		existing[event.ID] = struct{}{}
 	}
-	for _, archive := range pruneHistoryByTTL(&events, &mailboxes, settings, time.Now()) {
+	protected := a.neverExpireAddressSet()
+	for _, archive := range pruneHistoryByTTL(&events, &mailboxes, settings, a.now(), protected) {
 		_ = a.removeArchive(archive)
 	}
 	archiveBytes := archiveDirBytes(a.cfg.HistoryArchiveDir)
@@ -666,7 +690,22 @@ func (a *App) scanHistory() (historyState, error) {
 		events.Events = events.Events[len(events.Events)-settings.MaxEvents:]
 	}
 	if len(mailboxes.Entries) > settings.MaxMailboxes {
-		mailboxes.Entries = mailboxes.Entries[len(mailboxes.Entries)-settings.MaxMailboxes:]
+		var pinned, regular []MailboxHistoryEntry
+		for _, entry := range mailboxes.Entries {
+			if entry.NeverExpire || protected[entry.Address] {
+				pinned = append(pinned, entry)
+			} else {
+				regular = append(regular, entry)
+			}
+		}
+		keepRegular := settings.MaxMailboxes - len(pinned)
+		if keepRegular < 0 {
+			keepRegular = 0
+		}
+		if len(regular) > keepRegular {
+			regular = regular[len(regular)-keepRegular:]
+		}
+		mailboxes.Entries = append(pinned, regular...)
 	}
 	if err := atomicWriteJSON(a.cfg.HistoryEventsFile, events, 0o600); err != nil {
 		state.LastError = err.Error()
@@ -929,6 +968,8 @@ func (a *App) historyMailboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	tagFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tag")))
+	pinnedOnly := r.URL.Query().Get("pinned") == "1"
 	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	classification := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("classification")))
 	includeTest := r.URL.Query().Get("include_test") == "1"
@@ -942,6 +983,21 @@ func (a *App) historyMailboxes(w http.ResponseWriter, r *http.Request) {
 		if entry.Archived && !includeArchived {
 			continue
 		}
+		if pinnedOnly && !entry.NeverExpire {
+			continue
+		}
+		if tagFilter != "" {
+			matchedTag := false
+			for _, t := range entry.Tags {
+				if strings.EqualFold(t, tagFilter) {
+					matchedTag = true
+					break
+				}
+			}
+			if !matchedTag {
+				continue
+			}
+		}
 		if status != "" && strings.ToLower(entry.Status) != status {
 			continue
 		}
@@ -954,12 +1010,17 @@ func (a *App) historyMailboxes(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		if q != "" && !strings.Contains(strings.ToLower(strings.Join([]string{entry.Address, entry.Domain, entry.Source, entry.LastSubject}, " ")), q) {
+		if q != "" && !strings.Contains(strings.ToLower(strings.Join([]string{entry.Address, entry.Domain, entry.Source, entry.LastSubject, entry.Label, entry.Notes, strings.Join(entry.Tags, " ")}, " ")), q) {
 			continue
 		}
 		items = append(items, entry)
 	}
-	sort.SliceStable(items, func(i, j int) bool { return items[i].UpdatedAt > items[j].UpdatedAt })
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].NeverExpire != items[j].NeverExpire {
+			return items[i].NeverExpire
+		}
+		return items[i].UpdatedAt > items[j].UpdatedAt
+	})
 	limit, offset := historyLimitOffset(r)
 	total := len(items)
 	if offset > total {
@@ -1037,11 +1098,59 @@ func (a *App) historyMailboxUpdate(w http.ResponseWriter, r *http.Request) {
 		if value, ok := body["notes"]; ok {
 			doc.Entries[i].Notes = truncateRunes(text(value), 500)
 		}
+		if value, ok := body["label"]; ok {
+			label, err := parseAddressLabel(value)
+			if err != nil {
+				problem(w, http.StatusBadRequest, "bad_label", err.Error())
+				return
+			}
+			doc.Entries[i].Label = label
+		}
+		if value, ok := body["tags"]; ok {
+			tags, err := parseAddressTags(value)
+			if err != nil {
+				problem(w, http.StatusBadRequest, "bad_tags", err.Error())
+				return
+			}
+			doc.Entries[i].Tags = tags
+		}
+		if value, ok := body["never_expire"]; ok {
+			ne := boolValue(value)
+			doc.Entries[i].NeverExpire = ne
+			if ne {
+				doc.Entries[i].ExpiresAt = ""
+			}
+		}
+		if value, ok := body["pinned"]; ok {
+			ne := boolValue(value)
+			doc.Entries[i].NeverExpire = ne
+			if ne {
+				doc.Entries[i].ExpiresAt = ""
+			}
+		}
+		if value, ok := body["expires_in"]; ok {
+			ne, expAt, hasPol, err := parseAddressExpiresIn(value, a.now().UTC())
+			if err != nil {
+				problem(w, http.StatusBadRequest, "bad_expires_in", err.Error())
+				return
+			}
+			if hasPol {
+				doc.Entries[i].NeverExpire = ne
+				doc.Entries[i].ExpiresAt = expAt
+			}
+		}
 		doc.Entries[i].UpdatedAt = historyTimestamp()
 		if err := atomicWriteJSON(a.cfg.MailboxHistoryFile, doc, 0o600); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "历史邮箱保存失败"})
 			return
 		}
+		_ = a.setAddressMeta(AddressMeta{
+			Address:     doc.Entries[i].Address,
+			Label:       doc.Entries[i].Label,
+			Tags:        doc.Entries[i].Tags,
+			ExpiresAt:   doc.Entries[i].ExpiresAt,
+			NeverExpire: doc.Entries[i].NeverExpire,
+		})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": doc.Entries[i]})
 		return
 	}
@@ -1416,16 +1525,28 @@ func boundedTags(value any, maxTags, maxLen int) []string {
 }
 
 func (a *App) historyCleanupTargets() (events, mailboxes, legacy int) {
+	protected := a.neverExpireAddressSet()
 	a.historyMu.Lock()
 	doc, _ := a.loadHistoryEventsLocked()
 	mb, _ := a.loadMailboxHistoryLocked()
 	a.historyMu.Unlock()
+	for _, entry := range mb.Entries {
+		if entry.NeverExpire {
+			protected[entry.Address] = true
+		}
+	}
 	for _, event := range doc.Events {
+		if protected[event.Address] {
+			continue
+		}
 		if event.IsTest || event.Classification == "test" {
 			events++
 		}
 	}
 	for _, entry := range mb.Entries {
+		if entry.NeverExpire || protected[entry.Address] {
+			continue
+		}
 		if entry.IsTest || entry.Classification == "test" {
 			mailboxes++
 		}
@@ -1469,10 +1590,16 @@ func (a *App) historyCleanup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "历史数据读取失败"})
 		return
 	}
+	protected := a.neverExpireAddressSet()
+	for _, entry := range mbDoc.Entries {
+		if entry.NeverExpire {
+			protected[entry.Address] = true
+		}
+	}
 	keptEvents := eventsDoc.Events[:0]
 	removedEvents := 0
 	for _, event := range eventsDoc.Events {
-		if event.IsTest || event.Classification == "test" {
+		if !protected[event.Address] && (event.IsTest || event.Classification == "test") {
 			removedEvents++
 			if event.ArchiveRef != "" {
 				_ = a.removeArchive(event.ArchiveRef)
@@ -1485,7 +1612,7 @@ func (a *App) historyCleanup(w http.ResponseWriter, r *http.Request) {
 	keptMailboxes := mbDoc.Entries[:0]
 	removedMailboxes := 0
 	for _, entry := range mbDoc.Entries {
-		if entry.IsTest || entry.Classification == "test" {
+		if !entry.NeverExpire && !protected[entry.Address] && (entry.IsTest || entry.Classification == "test") {
 			removedMailboxes++
 			continue
 		}

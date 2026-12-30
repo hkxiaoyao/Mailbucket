@@ -450,7 +450,7 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 			deny(w, 403)
 			return
 		}
-		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts" || path == "/api/cloudflare/rekey")
+		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/v1/accounts/batch" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts" || path == "/api/cloudflare/rekey")
 		if c.mode == authTemp {
 			scope := "read"
 			switch {

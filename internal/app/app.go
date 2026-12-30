@@ -252,6 +252,8 @@ type App struct {
 	domainObserved map[string]struct{}
 	rrCounter      uint64
 
+	addrMetaMu sync.Mutex
+
 	sse *sseHub
 
 	sendMu     sync.RWMutex
@@ -386,6 +388,7 @@ func (a *App) routes() {
 	// Register static paths before wildcard patterns. ServeMux resolves by
 	// specificity, but keeping this order documents the Python compatibility trap.
 	a.route("GET /v1/accounts/me", a.v1AccountMe)
+	a.route("POST /v1/accounts/batch", a.v1CreateAccountBatch)
 	a.route("POST /v1/accounts/wildcard", a.v1CreateAccount)
 	a.route("POST /v1/accounts", a.v1CreateAccount)
 	a.route("GET /v1/inboxes/{iid}", a.v1InboxDetail)
