@@ -30,3 +30,8 @@ export MAILGO_BACKUP_DIR="$PWD/snapshot-before"
 - **自动迁移**：服务启动及读取 `data/cloudflare.json` 时，如发现旧版明文 `"token"` 记录，会自动加密并原子回写为 `enc: "v1"`；若迁移写入失败将直接报错，不会静默丢失 Token。
 - **主密码变更**：修改 `data/mailbucket.env` 中的 `API_KEY` 后，旧密文不会解出乱码，而是明确返回解密失败（HTTP `409`）。运维可通过管理接口 `POST /api/cloudflare/rekey`（携带 `{"old_master_key": "<旧主密码>"}`）或在控制台「设置 → Cloudflare DNS 账号」点击「用原主密码重新加密」一次性重加密，也可直接「换 Token」重新录入。
 - **回退说明**：若回退到不支持 `enc: "v1"` 的旧版本，需先备份并移除 `data/cloudflare.json`（旧版本无法解密 `token_enc`），随后在旧版本重新录入 Token 或改用 `CLOUDFLARE_API_TOKEN` 环境变量。
+
+## 域名统计与平台标记（`domain_stats.json` 与 `domains.json`）
+
+- 每个域名的建地址次数、收信次数与最近使用时间持久化在可选文件 `data/domain_stats.json`（权限 `0600`），启动时自动加载，缺失时从零初始化，不影响旧快照或历史数据。
+- 域名不可用平台标记保存在 `domains.json` 的可选字段 `"blocked_platforms": {"example.com": ["chatgpt"]}` 中；旧版本会将其作为未知元数据字段忽略，回退无需手工修改文件。

@@ -247,13 +247,19 @@ func (a *App) apiDomainsStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	enabledSet := stringSet(enabled)
 	sendingSet := stringSet(stringSlice(meta["sending"]))
+	blockedMap := blockedPlatformsMap(meta)
+	statsMap := a.domainStatsSnapshot()
 	_, health, _ := a.activeDomains()
 	rows := make([]map[string]any, 0, len(all))
 	for _, domain := range all {
+		bp := blockedMap[domain]
+		if bp == nil {
+			bp = []string{}
+		}
 		row := map[string]any{
 			"domain": domain, "enabled": hasString(enabledSet, domain), "sending": hasString(sendingSet, domain),
 			"valid": nil, "mx_ok": nil, "wild_ok": nil, "mx": "", "wildcard_mx": "", "pending": true,
-			"verified": a.verified(domain),
+			"verified": a.verified(domain), "blocked_platforms": bp, "stats": statsMap[domain],
 		}
 		if h, ok := health[domain]; ok {
 			for _, field := range []string{"valid", "mx_ok", "wild_ok", "mx", "wildcard_mx"} {
@@ -294,11 +300,21 @@ func (a *App) apiDomainToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	_, hasEnabled := body["enabled"]
 	_, hasSending := body["sending"]
+	_, hasBlocked := body["blocked_platforms"]
 	_, enabledOK := body["enabled"].(bool)
 	_, sendingOK := body["sending"].(bool)
-	if hasEnabled && !enabledOK || hasSending && !sendingOK || !hasEnabled && !hasSending {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少参数（enabled 或 sending）"})
+	if hasEnabled && !enabledOK || hasSending && !sendingOK || !hasEnabled && !hasSending && !hasBlocked {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少参数（enabled、sending 或 blocked_platforms）"})
 		return
+	}
+	var newBlocked []string
+	if hasBlocked {
+		var bpErr error
+		newBlocked, bpErr = parseBlockedPlatforms(body["blocked_platforms"])
+		if bpErr != nil {
+			problem(w, http.StatusBadRequest, "bad_platform", bpErr.Error())
+			return
+		}
 	}
 
 	enabled := stringSet(stringSlice(meta["enabled"]))
@@ -339,12 +355,26 @@ func (a *App) apiDomainToggle(w http.ResponseWriter, r *http.Request) {
 	meta["suspended"] = sortedStrings(suspended)
 	meta["enabled"] = sortedStrings(enabled)
 	meta["sending"] = sortedStrings(sending)
+	bp := blockedPlatformsMap(meta)
+	if hasBlocked {
+		if len(newBlocked) == 0 {
+			delete(bp, domain)
+		} else {
+			bp[domain] = newBlocked
+		}
+		saveBlockedPlatformsMap(meta, bp)
+	}
 	if err := atomicWriteJSON(a.cfg.DomainsFile, meta, 0o600); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存域名失败"})
 		return
 	}
+	curBlocked := bp[domain]
+	if curBlocked == nil {
+		curBlocked = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": map[string]any{
-		"domain": domain, "enabled": hasString(enabled, domain), "sending": hasString(sending, domain), "domains": all,
+		"domain": domain, "enabled": hasString(enabled, domain), "sending": hasString(sending, domain),
+		"blocked_platforms": curBlocked, "domains": all,
 	}})
 }
 
@@ -379,10 +409,19 @@ func (a *App) apiDomainDelete(w http.ResponseWriter, r *http.Request) {
 	if _, exists := meta["sending"]; exists {
 		meta["sending"] = removeDomain(stringSlice(meta["sending"]), domain)
 	}
+	if bp := blockedPlatformsMap(meta); len(bp) > 0 {
+		for k := range bp {
+			if within(k, domain) {
+				delete(bp, k)
+			}
+		}
+		saveBlockedPlatformsMap(meta, bp)
+	}
 	if err := atomicWriteJSON(a.cfg.DomainsFile, meta, 0o600); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存域名失败"})
 		return
 	}
+	a.deleteDomainStats(domain)
 	keys := a.loadKeys()
 	changed := false
 	for i := range keys {

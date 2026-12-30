@@ -44,6 +44,7 @@ func (a *App) loadState() {
 			a.usage[key] = value
 		}
 	}
+	a.loadDomainStats()
 }
 
 // Handler wraps the router with the legacy global API-call counter.

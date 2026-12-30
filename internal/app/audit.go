@@ -61,6 +61,8 @@ func auditAction(pattern string, b map[string]any) string {
 		return "domain.verify"
 	case "POST /api/domains/{domain}/challenge":
 		return "domain.challenge"
+	case "PUT /api/domains/platforms":
+		return "domain.platforms"
 	case "PUT /api/domains/{domain}":
 		return "domain.toggle"
 	case "DELETE /api/domains/{domain}":

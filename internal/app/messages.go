@@ -63,6 +63,7 @@ func (a *App) v1ListMessages(w http.ResponseWriter, r *http.Request, address str
 	sort.SliceStable(messages, func(i, j int) bool { return millis(messages[i]) > millis(messages[j]) })
 	items := make([]map[string]any, 0, len(messages))
 	for _, message := range messages {
+		a.recordDomainMessageReceived(address, textIDCompat(message["id"]))
 		items = append(items, a.messageItem(address, message))
 	}
 	q := r.URL.Query()
@@ -202,6 +203,7 @@ func (a *App) v1MessageNext(w http.ResponseWriter, r *http.Request) {
 				if !a.claimUnread(address, id) {
 					continue
 				}
+				a.recordDomainMessageReceived(address, id)
 				writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
 					"message": a.messageDetail(address, message), "inboxAddress": address,
 				}})

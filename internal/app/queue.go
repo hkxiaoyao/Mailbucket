@@ -70,6 +70,7 @@ func (a *App) enqueue(q queueState, hooks []Webhook, addr string) error {
 	}
 	for _, m := range msgs {
 		mid := textIDCompat(m["id"])
+		a.recordDomainMessageReceived(addr, mid)
 		for _, hook := range hooks {
 			if !hook.Enabled || !eventEnabled(hook.Events, received) {
 				continue

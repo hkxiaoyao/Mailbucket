@@ -451,7 +451,8 @@ func (a *App) finishDelete(d registrations, addr string) error {
 }
 func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 	ctx := a.authenticate(r)
-	if _, err := a.loadDomainMeta(); err != nil {
+	meta, err := a.loadDomainMeta()
+	if err != nil {
 		unavailable(w)
 		return
 	}
@@ -485,6 +486,37 @@ func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	lower := func(k string) string { return strings.ToLower(text(b[k])) }
 	l, d, sub := lower("localPart"), lower("domain"), lower("subdomain")
+	platformRaw := ""
+	if v, ok := b["platform"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			v1Error(w, 400, "invalid platform", "bad_platform")
+			return
+		}
+		platformRaw = strings.TrimSpace(s)
+	}
+	platform := ""
+	if platformRaw != "" {
+		var ok bool
+		platform, ok = normalizePlatformName(platformRaw)
+		if !ok {
+			v1Error(w, 400, "invalid platform", "bad_platform")
+			return
+		}
+	}
+	strategy := ""
+	if v, ok := b["strategy"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			v1Error(w, 400, "invalid strategy", "bad_strategy")
+			return
+		}
+		strategy = strings.ToLower(strings.TrimSpace(s))
+		if strategy != "" && strategy != "least_used" && strategy != "round_robin" && strategy != "random" {
+			v1Error(w, 400, "invalid strategy", "bad_strategy")
+			return
+		}
+	}
 	if sub != "" && lower("subdomainLabel") != "" && sub != lower("subdomainLabel") {
 		deny(w, 400)
 		return
@@ -508,18 +540,38 @@ func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 			d = domain
 		}
 	}
+	selection := map[string]any{"strategy": "explicit", "candidates": 1}
+	if platform != "" {
+		selection["platform"] = platform
+	}
 	if d == "" {
-		active, _, err := a.activeDomains()
+		active, health, err := a.activeDomains()
 		if err != nil {
 			unavailable(w)
 			return
 		}
 		active = filterDomains(active, ctx.item)
-		if len(active) == 0 {
-			v1Error(w, 400, "no domains", "no_domains")
+		wantWild := sub != "" || r.Pattern == "POST /v1/accounts/wildcard"
+		effStrategy := strategy
+		if effStrategy == "" {
+			effStrategy = "least_used"
+		}
+		picked, candidates, errCode, errMsg := a.selectDomain(meta, active, health, wantWild, platform, effStrategy)
+		if errCode != "" {
+			v1Error(w, 400, errMsg, errCode)
 			return
 		}
-		d = active[0]
+		d = picked
+		selection = map[string]any{
+			"strategy":        effStrategy,
+			"candidates":      candidates,
+			"selected_domain": picked,
+		}
+		if platform != "" {
+			selection["platform"] = platform
+		}
+	} else {
+		selection["selected_domain"] = d
 	}
 	if l == "" {
 		l = randomString(10)
@@ -555,10 +607,12 @@ func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.bumpStat("v1_accounts_created", 1)
+	a.recordDomainAccountCreated(c.Address)
 	_ = a.recordMailboxHistory(c.Address, "api")
 	data["mode"] = mode
 	data["domain"] = d
 	data["subdomain"] = sub
+	data["selection"] = selection
 	data["inboxType"] = "temp"
 	data["source"] = "api"
 	data["isActive"] = true

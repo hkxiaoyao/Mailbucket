@@ -3726,6 +3726,12 @@ async function renderDomains(silent = false) {
     g.innerHTML = rows.map(r => {
       const ok = r.mx_ok && r.verified, pending = r.valid == null;
       const c = pending ? 'var(--amber)' : ok ? 'var(--green)' : 'var(--red)';
+      const st = r.stats || {};
+      const bp = r.blocked_platforms || [];
+      const bpAttr = esc(bp.join(','));
+      const bpChips = bp.length
+        ? bp.map(p => `<span class="domain-res-tag err" style="cursor:pointer" title="点击移除 ${esc(p)} 平台限制" onclick="removeDomainPlatform('${esc(r.domain)}','${esc(p)}','${bpAttr}')">${esc(p)} ×</span>`).join(' ')
+        : '<span style="color:var(--dim);font-size:11px">无平台限制</span>';
       return `
         <div class="domain-card ${ok ? '' : 'invalid'} ${r.enabled === false ? 'disabled' : ''}">
           <div class="domain-name">◎ ${esc(r.domain)}</div>
@@ -3739,12 +3745,19 @@ async function renderDomains(silent = false) {
           </div>
           <div class="domain-info">
             ${esc(r.mx || '无 MX')}<br>${esc(r.wildcard_mx || '无通配 MX')}
+            <div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--line2);color:var(--muted)">
+              建址 ${Number(st.accounts_created || 0)} · 收信 ${Number(st.messages_received || 0)}${st.last_used_at ? ' · 最近 ' + esc(fmtTime(st.last_used_at) || st.last_used_at) : ''}
+            </div>
+            <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+              ${bpChips}
+            </div>
           </div>
           <div class="domain-actions">
             ${r.enabled === false ? '' : (ok ? `<button class="btn btn-secondary btn-sm" onclick="genForDomain('${esc(r.domain)}')">生成地址</button>` : '<button class="btn btn-secondary btn-sm" disabled>不可用</button>')}
             <button class="btn btn-ghost btn-sm" onclick="domainTXT('${esc(r.domain)}','challenge')">生成 TXT</button>
             <button class="btn btn-ghost btn-sm" onclick="domainCFTXT('${esc(r.domain)}')">CF 写 TXT</button>
             <button class="btn btn-ghost btn-sm" onclick="domainTXT('${esc(r.domain)}','verify')">验证 TXT</button>
+            <button class="btn btn-ghost btn-sm" onclick="editDomainPlatforms('${esc(r.domain)}','${bpAttr}')">平台标记</button>
             <button class="btn ${r.enabled === false ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="toggleDomain('${esc(r.domain)}',${r.enabled !== false})">${r.enabled === false ? '启用' : '停用'}</button>
             ${r.enabled === false ? '' : `<button class="btn btn-ghost btn-sm" onclick="toggleSend('${esc(r.domain)}',${r.sending !== false})">${r.sending ? '停发' : '发件'}</button>`}
             <button class="btn btn-danger-ghost btn-sm" onclick="deleteDomain('${esc(r.domain)}')">删除</button>
@@ -3855,6 +3868,38 @@ async function toggleDomain(d, disable) {
   } catch (e) {
     toast('操作失败：' + e.message, 'err');
   }
+}
+
+async function saveDomainPlatforms(domain, list) {
+  try {
+    const r = await sessionFetch('/api/domains/platforms', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain, blocked_platforms: list })
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || '保存失败');
+    toast('平台标记已更新', 'ok');
+    renderDomains();
+  } catch (e) {
+    toast(e.message || '保存失败', 'err');
+  }
+}
+
+async function editDomainPlatforms(domain, curCsv) {
+  const val = await promptUI({
+    title: '标记不可用平台 · ' + domain,
+    message: '逗号分隔平台名（如 chatgpt,openai）；建地址传入 platform 时将自动避开此域名，留空清除标记',
+    value: curCsv || ''
+  });
+  if (val === null) return;
+  const list = val.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+  await saveDomainPlatforms(domain, list);
+}
+
+async function removeDomainPlatform(domain, platform, curCsv) {
+  const list = (curCsv || '').split(',').map(s => s.trim()).filter(p => p && p !== platform);
+  await saveDomainPlatforms(domain, list);
 }
 
 async function deleteDomain(d) {
@@ -4470,7 +4515,8 @@ const API_DOCS = [
       ['POST', '/api/cloudflare/rekey', '重加密 CF Token', '主密码变更后提供 old_master_key 重新加密已保存的 Token', '仅主密码'],
       ['GET', '/api/cloudflare/zones', '拉取 CF Zone', '汇总已启用 CF 账号下全部 Zone（支持 ?account_id= 筛选）', '仅主密码'],
       ['GET', '/api/domains/status', '域名状态', '全量状态含 enabled/sending，仅主密码', '仅主密码'],
-      ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool}；开发件自动启用域名', '仅主密码'],
+      ['PUT', '/api/domains/platforms', '平台封禁标记', 'body:{"domain":"a.com","blocked_platforms":["chatgpt"]}；智能选域自动避让', '仅主密码'],
+      ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool,"blocked_platforms"?:[]}；开发件自动启用域名', '仅主密码'],
       ['DELETE', '/api/domains/{domain}', '删除域名', '移除域名及全部关联权限', '仅主密码'],
       ['GET', '/api/keys', '密钥列表', '含最近调用时间/次数/IP', '仅主密码'],
       ['POST', '/api/keys', '创建密钥', '创建子 Key', '仅主密码'],

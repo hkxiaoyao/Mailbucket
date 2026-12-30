@@ -247,6 +247,11 @@ type App struct {
 	cfBaseURL string
 	cfClient  *http.Client
 
+	domainStatsMu  sync.Mutex
+	domainStats    map[string]DomainStats
+	domainObserved map[string]struct{}
+	rrCounter      uint64
+
 	sendMu     sync.RWMutex
 	rawSender  func(mx, from string, to []string, raw []byte) error
 	dkimSigner func(raw []byte, domain string) ([]byte, error)
@@ -266,17 +271,19 @@ func New(cfg Config) (*App, error) {
 		return nil, errors.New("required paths are empty")
 	}
 	a := &App{
-		cfg:       cfg,
-		mux:       http.NewServeMux(),
-		client:    &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
-		watched:   make(map[string]bool),
-		seen:      make(map[string]map[string]struct{}),
-		stats:     defaultStats(),
-		usage:     make(map[string]usageRow),
-		mxLookup:  netMXLookup,
-		cfBaseURL: defaultCloudflareBaseURL,
-		cfClient:  &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect},
-		stopCh:    make(chan struct{}),
+		cfg:            cfg,
+		mux:            http.NewServeMux(),
+		client:         &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
+		watched:        make(map[string]bool),
+		seen:           make(map[string]map[string]struct{}),
+		stats:          defaultStats(),
+		usage:          make(map[string]usageRow),
+		mxLookup:       netMXLookup,
+		cfBaseURL:      defaultCloudflareBaseURL,
+		cfClient:       &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect},
+		domainStats:    make(map[string]DomainStats),
+		domainObserved: make(map[string]struct{}),
+		stopCh:         make(chan struct{}),
 	}
 	a.rawSender = smtpRawSender
 	a.dkimSigner = a.signDKIM
@@ -309,6 +316,7 @@ func (a *App) routes() {
 	a.route("GET /api/domains", a.apiDomains)
 	a.route("POST /api/domains", a.apiDomainsAdd)
 	a.route("GET /api/domains/status", a.apiDomainsStatus)
+	a.route("PUT /api/domains/platforms", a.apiDomainPlatforms)
 	a.route("PUT /api/domains/{domain}", a.apiDomainToggle)
 	a.route("DELETE /api/domains/{domain}", a.apiDomainDelete)
 	a.route("GET /api/cloudflare/accounts", a.listCloudflareAccounts)

@@ -403,8 +403,8 @@ func TestScopedKeyAndValidation(t *testing.T) {
 
 func TestRandomAccountShapeAndWildcardAlias(t *testing.T) {
 	f := newFixture(t)
-	// 普通端点不传 subdomain → 根域名邮箱（apex, mode=fixed）——2026-08-05 用户需求
-	rxApex := regexp.MustCompile(`^[a-z0-9]{10}@example\.com$`)
+	// 普通端点不传 subdomain → 根域名邮箱（apex, mode=fixed）；默认按 least_used 从有效域名选择
+	rxApex := regexp.MustCompile(`^[a-z0-9]{10}@example\.(?:com|net)$`)
 	w := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("/v1/accounts status=%d body=%s", w.Code, w.Body.String())
@@ -418,7 +418,7 @@ func TestRandomAccountShapeAndWildcardAlias(t *testing.T) {
 		t.Fatalf("/v1/accounts apex mode=%#v", d["data"])
 	}
 	// wildcard 端点保持强制通配（随机 6 位子域）
-	rx := regexp.MustCompile(`^[a-z0-9]{10}@[a-z0-9]{6}\.example\.com$`)
+	rx := regexp.MustCompile(`^[a-z0-9]{10}@[a-z0-9]{6}\.example\.(?:com|net)$`)
 	w = request(t, f.handler, http.MethodPost, "/v1/accounts/wildcard", masterKey, "", `{}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("/v1/accounts/wildcard status=%d body=%s", w.Code, w.Body.String())
@@ -433,11 +433,11 @@ func TestRandomAccountShapeAndWildcardAlias(t *testing.T) {
 	}
 	// 显式传 subdomain 两个端点都尊重
 	w = request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"localPart":"ok","subdomain":"ab12"}`)
-	if w.Code != http.StatusCreated || decode(t, w)["data"].(map[string]any)["address"] != "ok@ab12.example.com" {
+	if got := decode(t, w)["data"].(map[string]any)["address"].(string); w.Code != http.StatusCreated || (got != "ok@ab12.example.com" && got != "ok@ab12.example.net") {
 		t.Fatalf("explicit subdomain status=%d body=%s", w.Code, w.Body.String())
 	}
 	w = request(t, f.handler, http.MethodPost, "/v1/accounts/wildcard", masterKey, "", `{"localPart":"ok","subdomain":"ab12"}`)
-	if w.Code != http.StatusCreated || decode(t, w)["data"].(map[string]any)["address"] != "ok@ab12.example.com" {
+	if got := decode(t, w)["data"].(map[string]any)["address"].(string); w.Code != http.StatusCreated || (got != "ok@ab12.example.com" && got != "ok@ab12.example.net") {
 		t.Fatalf("wildcard explicit subdomain status=%d body=%s", w.Code, w.Body.String())
 	}
 }
