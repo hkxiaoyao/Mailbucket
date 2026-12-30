@@ -1,500 +1,58 @@
-<div align="center">
+# Mailbucket 个人版
 
-# Mailbucket
+[hkxiaoyao/Mailbucket](https://github.com/hkxiaoyao/Mailbucket) 为 Inbucket 提供临时邮箱、收件控制台、历史归档和 Webhook。单机单写，默认仅收信。升级前先读[迁移与恢复](docs/migration.md)。[English](README.en.md) · [API](baseline/openapi.yaml) · [安全边界](SECURITY.md)
 
-### 基于 Inbucket 的现代化临时邮箱、邮件中继与运维控制台
+## 全新部署
 
-<p>
-  <a href="https://github.com/clawpai/Mailbucket/actions/workflows/build.yml"><img src="https://github.com/clawpai/Mailbucket/actions/workflows/build.yml/badge.svg" alt="构建状态"></a>
-  <a href="https://github.com/clawpai/Mailbucket/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Go-1.26-00ADD8" alt="Go 1.26">
-  <img src="https://img.shields.io/badge/Docker-ready-2496ED" alt="Docker ready">
-</p>
-
-<p>
-  <a href="#截图预览">截图预览</a> ·
-  <a href="#整套一键部署-inbucket--mailbucket">整套一键部署</a> ·
-  <a href="#单独部署-mailbucket">单独部署 Mailbucket</a> ·
-  <a href="#单独部署-inbucket">单独部署 Inbucket</a> ·
-  <a href="#配置域名">配置域名</a>
-</p>
-
-</div>
-
-> Mailbucket 是独立项目，围绕 [Inbucket](https://github.com/inbucket/inbucket) 的邮件捕获能力构建，不是 Inbucket 官方项目。
-
-## 截图预览
-
-以下截图是使用虚构数据重新绘制的界面示意图，不来自真实服务器或真实邮箱。
-
-### 登录界面
-
-![Mailbucket 登录界面](docs/images/login.svg)
-
-### 控制台与收发方向
-
-![Mailbucket 控制台](docs/images/dashboard.svg)
-
-## 项目简介
-
-Mailbucket 为 Inbucket 增加了一套完整的管理控制面：
-
-- 临时邮箱、根域邮箱和随机子域邮箱；
-- 收件箱、未读状态、批量删除和自动清理；
-- 邮件验证码提取；
-- 纯文本、HTML 沙箱预览和 MIME 原文下载；
-- 纯文本、HTML、附件发件；
-- SMTP over TLS、DKIM 和域名发件权限；
-- 域名启停、MX 健康检查；
-- API Key、Webhook、审计和历史中心；
-- 轻量 Go 服务、Docker 和 systemd 部署。
-
-## 功能一览
-
-| 模块 | 能力 |
-|---|---|
-| 收件 | 临时地址、根域地址、随机子域、未读、批量删除、自动清理 |
-| 识别 | 数字验证码、字母数字验证码、上下文识别 |
-| 查看 | 纯文本、HTML 沙箱预览、MIME 原文、附件信息 |
-| 发件 | 纯文本、HTML、附件、SMTP TLS、DKIM、域名权限 |
-| 管理 | 域名启停、发件权限、MX 检查、API Key、Webhook |
-| 历史 | 收件、发件、审计动态、历史邮箱、归档策略 |
-| 运维 | OpenAPI、Docker Compose、systemd、GitHub Actions、GHCR |
-
-## 整套一键部署：Inbucket + Mailbucket
-
-这是完整部署方式：**一条命令同时安装 Inbucket 和 Mailbucket，并自动把两者连接起来**。不需要先单独部署 Inbucket，也不需要手动填写容器地址。
-
-在一台全新、已经安装 Docker 和 Git 的 Linux 服务器上执行：
+准备 Docker Compose、Git、OpenSSL、已签发证书的 HTTPS 入口和自己的 DNS 域名。公网只放行收信 TCP 25 和 HTTPS TCP 443，包括 IPv6。安装脚本会启动服务，验证完成前保持公网入口关闭。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/clawpai/Mailbucket/main/deploy/install.sh | sudo bash -s -- all
+git clone https://github.com/hkxiaoyao/Mailbucket.git
+cd Mailbucket
+# 检查脚本后，在目标机新目录安装
+sudo bash deploy/install.sh all --dir /opt/mailbucket
 ```
 
-这条命令会自动完成：
+完整模式采用 [Compose](compose.yaml) 构建本地镜像。发布目标为 `ghcr.io/hkxiaoyao/mailbucket`。安装器只对来源一致、工作树干净的副本快进更新。首次生成的 `data/mailbucket.env` 仅限服务账户读取。用安全通道取得主凭证，不要打印到日志。修改目标目录 `data/domains.json` 的 domains 和 enabled，保持 sending 为空。在 Compose 的 .env 设置 MAILGO_MAIL_HOST 为邮件主机名，重新创建 Mailbucket 服务。
 
-1. 下载 Mailbucket 源码；
-2. 创建 `/opt/mailbucket`；
-3. 创建 Inbucket 邮件存储目录；
-4. 创建 Mailbucket 状态目录；
-5. 生成随机主密码；
-6. 生成示例域名配置；
-7. 创建 Inbucket 容器；
-8. 创建 Mailbucket 容器；
-9. 创建内部 Docker 网络；
-10. 设置 Mailbucket → Inbucket 的连接地址为 `http://inbucket:9000`；
-11. 启动两个服务；
-12. 持久化邮件和 Mailbucket 状态。
-
-安装目录默认是 `/opt/mailbucket`。自定义目录：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/clawpai/Mailbucket/main/deploy/install.sh | sudo bash -s -- all --dir /srv/mailbucket
-```
-
-部署完成后：
+固定 Inbucket 3.1.1 镜像如下。
 
 ```text
-Mailbucket 控制台：http://127.0.0.1:8090
-Inbucket 原生界面：http://127.0.0.1:9000
-SMTP 收件端口：服务器 25
+inbucket/inbucket@sha256:4a4c4cf553967e1863e4f48c828774786ac9ee73c53b3a3ecef10f66e5a2cdfb
 ```
 
-主密码位置：
+整套或单独部署 Inbucket 均须 `INBUCKET_MAILBOXNAMING=full`、文件存储、全新卷挂到 /storage、25:2500，原生 HTTP 仅容器内或 127.0.0.1:9000。完整模式卷为 data/inbucket-full，保留期配置为 24 小时。另设磁盘监控，容量上限和主动清理也会导致邮件消失。SMTP catch-all 仍可能收到未登记的地址，加号扩展不能作为独立邮箱。
 
-```text
-/opt/mailbucket/data/mailbucket.env
+已有上游时执行 `sudo bash deploy/install.sh mailbucket --inbucket-url http://inbucket.internal:9000`，该地址必须从容器内可达，后续 Compose 操作也需设置 INBUCKET_URL。外接模式的历史扫描另需只读挂载相应新卷的 mail 目录。用 sam@example.com 和 sam@example.net 代表两个自有测试域，完成双域实收、读原文、删 A 后 B 完整的验收再切流。不要向示例域外发。
+
+## HTTPS 与域名
+
+反代仅转到 127.0.0.1:8090，不转发原生 Inbucket API、页面或 WebSocket。示例放在自己的 TLS 虚拟主机中，拒绝非本站 Host。代理覆盖来源头。MAILGO_TRUSTED_PROXIES 默认为空，仅填实际直连反代的 CIDR，容器内注意网桥来源。
+
+```nginx
+listen 443 ssl;
+listen [::]:443 ssl;
+server_name mail.example.com;
+location / {
+    proxy_pass http://127.0.0.1:8090;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_read_timeout 50s;
+}
 ```
 
-查看两个服务：
+配置根域与所需通配子域的 MX 指向 MAILGO_MAIL_HOST。HTTPS 登录后在域名中心生成 TXT，按返回值发布到 `_mailbucket.<域名>`，24 小时内点击验证并重新检测 MX。保持 TXT 可查询。每 6 小时复验，临时解析故障最多沿用上次证明 24 小时加一分钟时钟容差。换挑战会使旧授权失效。单列子域单独验证。
 
-```bash
-cd /opt/mailbucket
-docker compose -f compose.yaml ps
-docker compose -f compose.yaml logs -f mailbucket inbucket
-```
+## 权限与限额
 
-停止整套服务：
+- 网页通过同源 JSON POST /auth 登录，使用 8 小时 Secure、HttpOnly、SameSite=Strict Cookie。GET /auth 恢复防伪标记，写操作及 next 需 X-CSRF-Token。POST /logout 作废会话。旧浏览器密码自动清除。
+- 脚本用 X-API-Key 或 Authorization Bearer。主凭证管理全局，子 Key 仅在授权域收件，空范围覆盖全部可用域。同域使用者可访问同域邮箱。创建和重置时只显示一次，服务器保留完整 SHA-256 摘要。
+- POST /v1/accounts 的 address 为完整地址，或传 localPart、domain、subdomain。返回 tmp_ 令牌，默认 read 一小时，最长 86400 秒且不超过父 Key。按需追加 seen、watch、delete_message、delete_account。POST /v1/token 换发且不延寿，POST /v1/token/revoke 自撤或由管理员传 jti。旧短签名失效。
+- 每分钟 MAILGO_RATE_LOGIN=5、MAILGO_RATE_CREATE=20、MAILGO_RATE_READ=120、MAILGO_RATE_SEND=5。登录按来源，其余同时按来源和主体。429 限流看 Retry-After。MAILGO_ADDRESS_QUOTA=2000，子 Key 可设 addressQuota。quota_exceeded 时注销不用的地址。清空邮件、过期或删除历史不会释放名额。
+- MAILGO_SEND_ENABLED 默认 false。确需发送时配置域名 sending、TXT、MX、DKIM 和网络出口策略。HTTP 仅管理员。内部 SMTP 提交还需显式模式和证书，不对公网开放。没有新增直投能力。
+- Webhook 使用完整邮箱，首次扫描投递尚存消息。接收方按 deliveryId 去重，核对 X-YYDS-Delivery 和签名。更改 URL 默认停用，核对后再启用。参见迁移说明。
 
-```bash
-cd /opt/mailbucket
-docker compose -f compose.yaml down
-```
+## 验证
 
-整套部署的实际连接关系：
-
-```text
-公网 SMTP :25
-      ↓
-Inbucket :2500
-      ↓ HTTP/API
-Mailbucket → http://inbucket:9000
-      ↓
-管理控制台 :8090
-```
-
-### 不使用远程脚本的一键命令
-
-如果希望先下载脚本再执行：
-
-```bash
-mkdir -p /opt/mailbucket-installer
-curl -fsSL https://raw.githubusercontent.com/clawpai/Mailbucket/main/deploy/install.sh \
-  -o /opt/mailbucket-installer/install.sh
-chmod 700 /opt/mailbucket-installer/install.sh
-sudo /opt/mailbucket-installer/install.sh all
-```
-
-### 手动整套部署
-
-如果不使用安装脚本，也可以执行：
-
-```bash
-git clone https://github.com/clawpai/Mailbucket.git /opt/mailbucket
-cd /opt/mailbucket
-mkdir -p data/inbucket data/archive data/dkim data/tls
-cp data/domains.example.json data/domains.json
-printf 'API_KEY=%s\n' "$(openssl rand -hex 32)" > data/mailbucket.env
-chmod 600 data/mailbucket.env
-docker compose -f compose.yaml up -d --build
-```
-
-这里使用 `compose.yaml`，它会同时启动：
-
-```text
-inbucket
-mailbucket
-```
-
-Mailbucket 在 Compose 网络内通过服务名 `inbucket` 访问 Inbucket，不使用 `localhost`，因此两个容器可以直接搭配工作。
-
-## 单独部署 Mailbucket
-
-适用于已经运行 Inbucket，或希望把 Inbucket 放在其他机器/集群的场景。
-
-### 服务器一键命令
-
-把 `<INBUCKET_URL>` 替换成现有 Inbucket 的 HTTP/API 地址：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/clawpai/Mailbucket/main/deploy/install.sh | sudo bash -s -- mailbucket --inbucket-url '<INBUCKET_URL>'
-```
-
-例如：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/clawpai/Mailbucket/main/deploy/install.sh | sudo bash -s -- mailbucket --inbucket-url 'http://127.0.0.1:9000'
-```
-
-自定义安装目录：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/clawpai/Mailbucket/main/deploy/install.sh | sudo bash -s -- mailbucket --inbucket-url 'http://127.0.0.1:9000' --dir /srv/mailbucket
-```
-
-脚本会自动：
-
-1. 下载或更新 Mailbucket；
-2. 创建数据目录；
-3. 复制域名示例配置；
-4. 生成随机主密码；
-5. 创建并启动 Mailbucket 容器；
-6. 将 `-inbucket-url` 指向指定的 Inbucket。
-
-控制台默认地址：
-
-```text
-http://127.0.0.1:8090
-```
-
-### 手动 Docker 命令
-
-```bash
-git clone https://github.com/clawpai/Mailbucket.git /opt/mailbucket
-cd /opt/mailbucket
-mkdir -p data/inbucket data/archive data/dkim data/tls
-cp data/domains.example.json data/domains.json
-printf 'API_KEY=%s\n' "$(openssl rand -hex 32)" > data/mailbucket.env
-chmod 600 data/mailbucket.env
-INBUCKET_URL='http://127.0.0.1:9000' docker compose -f compose.mailbucket.yaml up -d --build
-```
-
-`compose.mailbucket.yaml` 不会启动 Inbucket，只启动 Mailbucket，并通过 `INBUCKET_URL` 连接已有 Inbucket。
-
-## 单独部署 Inbucket
-
-Mailbucket 的收件层基于 Inbucket。可以直接使用 Inbucket 官方镜像，也可以从官方仓库构建。
-
-官方项目：
-
-```text
-https://github.com/inbucket/inbucket
-```
-
-### 使用官方 Docker 镜像
-
-```bash
-docker run -d \
-  --name inbucket \
-  --restart unless-stopped \
-  -p 127.0.0.1:9000:9000 \
-  -p 0.0.0.0:25:2500 \
-  -v "$PWD/data/inbucket:/storage" \
-  -e INBUCKET_WEB_ADDR=0.0.0.0:9000 \
-  -e INBUCKET_SMTP_ADDR=0.0.0.0:2500 \
-  inbucket/inbucket:latest
-```
-
-参数说明：
-
-- `9000`：Inbucket Web/API；
-- `2500`：容器内 SMTP 接收端口；
-- 宿主机 `25`：对外接收邮件；
-- `/storage`：Inbucket 持久化数据目录。
-
-然后将 Mailbucket 的参数设置为：
-
-```text
--inbucket-url http://127.0.0.1:9000
-```
-
-如果 Mailbucket 也在 Docker 容器中，推荐把两个容器加入同一网络，并使用容器服务名：
-
-```text
--inbucket-url http://inbucket:9000
-```
-
-### 从 Inbucket 源码构建
-
-```bash
-git clone https://github.com/inbucket/inbucket.git
-cd inbucket
-docker build -t inbucket:local .
-docker run -d \
-  --name inbucket \
-  --restart unless-stopped \
-  -p 127.0.0.1:9000:9000 \
-  -p 0.0.0.0:25:2500 \
-  -v "$PWD/data:/storage" \
-  inbucket:local
-```
-
-Inbucket 的具体环境变量、版本参数和许可证，请以官方仓库文档为准。
-
-## 本地 Go 部署
-
-### 环境要求
-
-- Go 1.26 或兼容版本；
-- Inbucket；
-- 可写数据目录；
-- 需要公网发件时准备 TLS 证书、SPF、DKIM 和 DMARC。
-
-### 编译
-
-```bash
-go mod download
-go build -o ./mailbucket ./cmd/mail-go
-```
-
-### 初始化
-
-```bash
-mkdir -p data/inbucket/mail data/archive data/dkim data/tls
-cp data/domains.example.json data/domains.json
-printf 'API_KEY=请替换为随机主密码\n' > data/mailbucket.env
-chmod 600 data/mailbucket.env
-```
-
-### 启动
-
-```bash
-./mailbucket \
-  -mode http \
-  -http-addr 127.0.0.1:8090 \
-  -env-file ./data/mailbucket.env \
-  -keys-file ./data/keys.json \
-  -domains-file ./data/domains.json \
-  -health-file ./data/domain_health.json \
-  -usage-file ./data/key_usage.json \
-  -stats-file ./data/stats.json \
-  -webhooks-file ./data/webhooks.json \
-  -deliveries-file ./data/webhook_deliveries.json \
-  -openapi-file ./baseline/openapi.yaml \
-  -send-log-file ./data/send_log.json \
-  -ui-file ./prod/new_index.html \
-  -mail-data ./data/inbucket/mail \
-  -inbucket-url http://127.0.0.1:9000
-```
-
-打开：
-
-```text
-http://127.0.0.1:8090/
-```
-
-使用 `data/mailbucket.env` 中的 `API_KEY` 登录。
-
-## 配置域名
-
-```bash
-cp data/domains.example.json data/domains.json
-```
-
-字段：
-
-- `domains`：允许管理的域名；
-- `enabled`：允许创建邮箱和收件的域名；
-- `sending`：允许发件的域名；
-- `reject_apex`：是否禁止根域邮箱；
-- `min_level` / `max_level`：随机子域层级范围。
-
-发件前配置 DNS：
-
-```text
-MX      example.com  -> 邮件接收主机
-SPF     按发件出口配置
-DKIM    按 selector 配置公钥 TXT
-DMARC   根据实际投递情况配置策略
-```
-
-## HTTP API
-
-完整接口见：
-
-```text
-baseline/openapi.yaml
-```
-
-常用接口：
-
-```text
-GET  /health
-GET  /api/domains
-POST /v1/accounts
-GET  /v1/messages
-GET  /v1/messages/{id}
-GET  /v1/sources/{id}
-POST /send
-GET  /send/log
-GET  /api/history/messages
-```
-
-## 发件示例
-
-```bash
-curl -X POST http://127.0.0.1:8090/send \
-  -H 'Content-Type: application/json' \
-  -H "X-API-Key: $MAILBUCKET_API_KEY" \
-  -d '{
-    "to": "recipient@example.net",
-    "subject": "测试邮件",
-    "text": "这是一封测试邮件。",
-    "html": "<p><strong>HTML 内容</strong></p>",
-    "from_domain": "example.com",
-    "from_prefix": "notice"
-  }'
-```
-
-附件使用 `attachments[].data_base64`，详细字段见 OpenAPI 文档。默认限制为单个附件约 5 MB、总附件约 8 MB、最多 10 个附件。
-
-## GitHub Actions 与 GHCR
-
-`.github/workflows/build.yml` 会执行：
-
-- Go 格式检查；
-- `go test ./...`；
-- `go vet ./...`；
-- 前端 JavaScript 和 HTML 结构检查；
-- Linux amd64 构建；
-- Docker BuildKit 构建。
-
-Push 到 `main` 或版本 Tag 时发布 GHCR 镜像：
-
-```text
-ghcr.io/clawpai/mailbucket:main
-ghcr.io/clawpai/mailbucket:latest
-ghcr.io/clawpai/mailbucket:<commit-sha>
-```
-
-## 生产部署建议
-
-推荐拓扑：
-
-```text
-公网 HTTPS :443
-      │
-      ▼
-Nginx / Caddy
-      │
-      ▼
-Mailbucket HTTP 127.0.0.1:8090
-      │
-      ▼
-Inbucket HTTP 127.0.0.1:9000
-```
-
-- Mailbucket HTTP 管理端建议只监听本机；
-- Inbucket Web/API 建议只监听本机或内部 Docker 网络；
-- SMTP 接收端口按需开放；
-- 管理端通过 HTTPS 反向代理访问；
-- 主密码、API Key、TLS/DKIM 私钥通过外部文件或挂载卷提供；
-- 生产数据目录单独备份，不放在源码目录提交。
-
-## HTML 邮件预览
-
-HTML 邮件预览使用 sandbox iframe，默认不授予脚本、同源、表单和顶层导航权限。原始邮件以 `message/rfc822` 形式读取或下载。
-
-生产部署可在反向代理增加 CSP，并根据需要增加远程图片开关和附件下载提示。
-
-## 开发与测试
-
-```bash
-gofmt -w ./cmd ./internal
-go test ./...
-go vet ./...
-```
-
-前端检查：
-
-```bash
-python3 - <<'PY'
-from pathlib import Path
-import re
-s = Path('prod/new_index.html').read_text()
-js = re.search(r'<script>(.*)</script>', s, re.S).group(1)
-Path('/tmp/mailbucket-ui.js').write_text(js)
-assert s.count('<div') == s.count('</div>')
-assert s.count('<section') == s.count('</section>')
-PY
-node --check /tmp/mailbucket-ui.js
-```
-
-## 项目文件
-
-- `deploy/install.sh`：服务器一键部署脚本（需要 root 权限）；
-- `Dockerfile`：Mailbucket 镜像构建；
-- `compose.yaml`：Inbucket + Mailbucket 组合部署；
-- `compose.mailbucket.yaml`：单独部署 Mailbucket；
-- `deploy/mailbucket.service`：systemd 模板；
-- `baseline/openapi.yaml`：OpenAPI 文档；
-- `docs/images/`：虚构数据绘制的界面示意图。
-
-## 社区支持
-
-本项目受到 [LINUX DO 社区](https://linux.do) 的交流与反馈支持：
-
-[访问 LINUX DO 社区 →](https://linux.do)
-
-## 许可证
-
-Mailbucket 采用 MIT License，见 [LICENSE](LICENSE)。Inbucket 是独立项目，使用 Inbucket 时请遵守其官方仓库中的许可证和版权声明。
-
-## 贡献
-
-欢迎提交 Issue 和 Pull Request：
-
-- 新功能请补充测试；
-- 涉及认证、SMTP、HTML、附件和原文接口的改动请说明行为变化；
-- 提交前运行完整测试和 Docker 构建；
-- UI 改动建议同时更新示意图或说明文档。
+Go 1.26、Node 和 Docker Compose 可用时运行 `go test ./...`、`go test -race ./...`、`go vet ./...`、`go build ./cmd/mail-go`。隔离主机预载上述摘要后用 `MAILBUCKET_TEST_INBUCKET=1 go test -count=1 ./internal/app -run '^TestM22$'` 启动仅回环、无复用卷的 SMTP 验收容器。

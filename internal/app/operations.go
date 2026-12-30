@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
@@ -66,7 +67,7 @@ func (a *App) recordUsage(key, ip string) {
 	if key == "" {
 		return
 	}
-	hash := usageHash(key)
+	hash := key[:12]
 	a.stateMu.Lock()
 	row := a.usage[hash]
 	row.Count++
@@ -74,20 +75,6 @@ func (a *App) recordUsage(key, ip string) {
 	row.LastIP = ip
 	a.usage[hash] = row
 	a.stateMu.Unlock()
-}
-
-func clientIP(r *http.Request) string {
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return ip
-	}
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		return strings.TrimSpace(strings.Split(forwarded, ",")[0])
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
 }
 
 func (a *App) statsSnapshot() map[string]any {
@@ -130,13 +117,19 @@ func (a *App) startJobs() {
 	go func() {
 		defer a.jobsWG.Done()
 		flushTicker := time.NewTicker(30 * time.Second)
+		proofTicker := time.NewTicker(6 * time.Hour)
+		defer proofTicker.Stop()
 		healthTicker := time.NewTicker(24 * time.Hour)
 		defer flushTicker.Stop()
 		defer healthTicker.Stop()
 		for {
 			select {
 			case <-flushTicker.C:
-				_ = a.Flush()
+				if a.Flush() != nil {
+					log.Print("counter flush failed")
+				}
+			case <-proofTicker.C:
+				a.renewProofs()
 			case <-healthTicker.C:
 				_, _ = a.runHealthCheck()
 			case <-a.stopCh:
@@ -155,7 +148,9 @@ func (a *App) startJobs() {
 			for _, webhook := range webhooks {
 				if webhook.Enabled && eventEnabled(webhook.Events, "message.received") && watchCount > 0 {
 					interval = 3 * time.Second
-					_ = a.runWebhookCycle()
+					if a.runWebhookCycle() != nil {
+						log.Print("webhook cycle failed; inspect state and upstream")
+					}
 					break
 				}
 			}
@@ -173,7 +168,9 @@ func (a *App) startJobs() {
 		for {
 			select {
 			case <-ticker.C:
-				_, _ = a.scanHistory()
+				if _, e := a.scanHistory(); e != nil {
+					log.Print("history scan failed")
+				}
 			case <-a.stopCh:
 				return
 			}
@@ -293,7 +290,7 @@ func (a *App) runHealthCheck() ([]map[string]any, error) {
 			for domain := range jobs {
 				mx, mxErr := a.lookupMX(domain)
 				wild, wildErr := a.lookupMX("*." + domain)
-				if (mxErr != nil || len(mx) == 0) || (wildErr != nil || len(wild) == 0) {
+				if mxErr != nil && wildErr != nil {
 					if old, ok := previousRows[domain].(map[string]any); ok {
 						copy := make(map[string]any, len(old))
 						for key, value := range old {
@@ -305,8 +302,8 @@ func (a *App) runHealthCheck() ([]map[string]any, error) {
 				}
 				mxText := strings.Join(mx, " | ")
 				wildText := strings.Join(wild, " | ")
-				mxOK := strings.Contains(strings.ToLower(mxText), strings.ToLower(a.cfg.MailHost))
-				wildOK := strings.Contains(strings.ToLower(wildText), strings.ToLower(a.cfg.MailHost))
+				mxOK := mxErr == nil && matchesMX(mx, a.cfg.MailHost)
+				wildOK := wildErr == nil && matchesMX(wild, a.cfg.MailHost)
 				results <- result{domain: domain, row: map[string]any{
 					"domain": domain, "mx": mxText, "wildcard_mx": wildText,
 					"mx_ok": mxOK, "wild_ok": wildOK, "valid": mxOK && wildOK,
@@ -373,7 +370,10 @@ func (a *App) auditMailbox(w http.ResponseWriter, r *http.Request) {
 	if !a.requireMaster(w, r, false) {
 		return
 	}
-	messages := a.loadMailbox(r.PathValue("name"))
+	messages, ok := a.fetchMailbox(w, r.PathValue("name"))
+	if !ok {
+		return
+	}
 	a.bumpStat("audit_queries", 1)
 	a.bumpStat("mails_observed", float64(len(messages)))
 	rows := make([]map[string]any, 0, len(messages))
@@ -434,8 +434,8 @@ type parsedRawMail struct {
 	From, To, Subject, Date, Text, HTML string
 }
 
-func parseRawMail(path string, full bool) (parsedRawMail, error) {
-	file, err := os.Open(path)
+func (a *App) parseRawMail(path string, full bool) (parsedRawMail, error) {
+	file, err := openConfined(a.cfg.MailDataBase, path)
 	if err != nil {
 		return parsedRawMail{}, err
 	}
@@ -556,7 +556,7 @@ func (a *App) auditRecent(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = make([]map[string]any, 0, 40)
 		for _, candidate := range a.recentFiles(60) {
-			parsed, err := parseRawMail(candidate.path, false)
+			parsed, err := a.parseRawMail(candidate.path, false)
 			if err != nil || isBounce(parsed.From, parsed.Subject) {
 				continue
 			}
@@ -599,7 +599,7 @@ func (a *App) auditRecentMessageRaw(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusNotFound, "邮件不存在或已清理", "not_found")
 		return
 	}
-	file, err := os.Open(real)
+	file, err := openConfined(a.cfg.MailDataBase, real)
 	if err != nil {
 		v1Error(w, http.StatusNotFound, "邮件不存在或已清理", "not_found")
 		return
@@ -628,7 +628,7 @@ func (a *App) auditRecentMessage(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusBadRequest, "invalid path", "bad_request")
 		return
 	}
-	parsed, err := parseRawMail(real, true)
+	parsed, err := a.parseRawMail(real, true)
 	if err != nil {
 		v1Error(w, http.StatusNotFound, "邮件不存在或已清理", "not_found")
 		return
@@ -637,4 +637,14 @@ func (a *App) auditRecentMessage(w http.ResponseWriter, r *http.Request) {
 		"from": parsed.From, "to": parsed.To, "subject": parsed.Subject, "date": parsed.Date,
 		"text": parsed.Text, "html": parsed.HTML, "verificationCode": extractCode(parsed.Subject, parsed.Text),
 	}})
+}
+
+func matchesMX(records []string, host string) bool {
+	for _, record := range records {
+		fields := strings.Fields(record)
+		if len(fields) > 0 && strings.EqualFold(strings.TrimSuffix(fields[len(fields)-1], "."), strings.TrimSuffix(host, ".")) {
+			return true
+		}
+	}
+	return false
 }

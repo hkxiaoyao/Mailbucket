@@ -9,9 +9,7 @@
     "example.net",
     "example.org"
   ],
-  "sending": [
-    "example.com"
-  ],
+  "sending": [],
   "reject_apex": false,
   "min_level": 0,
   "max_level": 3,

@@ -5,8 +5,9 @@
 建议运行前创建：
 
 ```bash
-mkdir -p data/inbucket/mail data/archive
-printf 'API_KEY=change-me\n' > data/mailbucket.env
+mkdir -p data/inbucket-full/mail data/archive
+umask 077
+printf 'API_KEY=%s\n' "$(openssl rand -hex 32)" > data/mailbucket.env
 chmod 600 data/mailbucket.env
 ```
 

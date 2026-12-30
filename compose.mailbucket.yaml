@@ -6,10 +6,17 @@ services:
     image: mailbucket:local
     container_name: mailbucket
     restart: unless-stopped
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8090:8090"
+    environment:
+      MAILGO_MAIL_HOST: ${MAILGO_MAIL_HOST:-mail.example.com}
+      MAILGO_RATE_LOGIN: ${MAILGO_RATE_LOGIN:-5}
+      MAILGO_RATE_CREATE: ${MAILGO_RATE_CREATE:-20}
+      MAILGO_RATE_READ: ${MAILGO_RATE_READ:-120}
+      MAILGO_RATE_SEND: ${MAILGO_RATE_SEND:-5}
+      MAILGO_SEND_ENABLED: "${MAILGO_SEND_ENABLED:-false}"
+      MAILGO_TRUSTED_PROXIES: "${MAILGO_TRUSTED_PROXIES:-}"
+      MAILGO_ADDRESS_QUOTA: ${MAILGO_ADDRESS_QUOTA:-2000}
     command:
       - -mode
       - http
@@ -40,7 +47,7 @@ services:
       - -mail-data
       - /app/data/inbucket/mail
       - -inbucket-url
-      - ${INBUCKET_URL:-http://host.docker.internal:9000}
+      - ${INBUCKET_URL:?internal Inbucket URL required}
     volumes:
       - ./data:/app/data
       - ./prod:/app/prod:ro

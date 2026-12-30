@@ -52,7 +52,9 @@ func (a *App) appendSendLog(entry SendLogEntry) error {
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
 	var doc sendLogDocument
-	_ = readJSON(a.cfg.SendLogFile, &doc)
+	if err := readJSON(a.cfg.SendLogFile, &doc); err != nil {
+		return err
+	}
 	doc.Log = append(doc.Log, entry)
 	if len(doc.Log) > 50 {
 		doc.Log = doc.Log[len(doc.Log)-50:]
@@ -168,7 +170,20 @@ func (a *App) sendMailHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	active, _, _ := a.activeDomains()
 	if !containsString(active, fromDomain) {
+		if !a.verified(fromDomain) {
+			deny(w, 403)
+			return
+		}
+		_, health, _ := a.activeDomains()
+		if !boolAny(health[fromDomain]["mx_ok"]) {
+			deny(w, 403)
+			return
+		}
 		meta, _ := a.loadDomainMeta()
+		if containsString(stringSlice(meta["suspended"]), fromDomain) {
+			deny(w, 403)
+			return
+		}
 		if containsString(stringSlice(meta["domains"]), fromDomain) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "该域名已停用或 MX 无效: " + fromDomain})
 			return
@@ -179,6 +194,9 @@ func (a *App) sendMailHTTP(w http.ResponseWriter, r *http.Request) {
 	meta, _ := a.loadDomainMeta()
 	if !containsString(stringSlice(meta["sending"]), fromDomain) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "该域名未配置发件权限: " + fromDomain})
+		return
+	}
+	if a.limited(w, r, "SEND", a.authenticate(r).actor()) {
 		return
 	}
 	from := fromPrefix + "@" + fromDomain

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/clawpai/mailbucket/internal/app"
+	"github.com/hkxiaoyao/Mailbucket/internal/app"
 )
 
 // Build the actual CLI once. All invocations use temporary data, loopback

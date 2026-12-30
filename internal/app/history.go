@@ -465,7 +465,7 @@ func (a *App) archiveRawMail(path, eventID string, maxBytes int64) (string, int6
 	if existing, err := os.Stat(ref); err == nil {
 		return ref, existing.Size(), nil
 	}
-	in, err := os.Open(path)
+	in, err := openConfined(a.cfg.MailDataBase, path)
 	if err != nil {
 		return "", 0, err
 	}
@@ -486,7 +486,7 @@ func (a *App) archiveRawMail(path, eventID string, maxBytes int64) (string, int6
 		copyErr = closeErr
 	}
 	if copyErr != nil {
-		_ = os.Remove(ref)
+		_ = a.removeArchive(ref)
 		return "", 0, copyErr
 	}
 	stat, err := os.Stat(ref)
@@ -571,7 +571,7 @@ func (a *App) scanHistory() (historyState, error) {
 		existing[event.ID] = struct{}{}
 	}
 	for _, archive := range pruneHistoryByTTL(&events, &mailboxes, settings, time.Now()) {
-		_ = os.Remove(archive)
+		_ = a.removeArchive(archive)
 	}
 	archiveBytes := archiveDirBytes(a.cfg.HistoryArchiveDir)
 	files, added := 0, 0
@@ -619,7 +619,7 @@ func (a *App) scanHistory() (historyState, error) {
 		if _, ok := existing[eventID]; ok {
 			return nil
 		}
-		parsed, parseErr := parseRawMail(path, true)
+		parsed, parseErr := a.parseRawMail(path, true)
 		if parseErr != nil {
 			return nil
 		}
@@ -640,7 +640,7 @@ func (a *App) scanHistory() (historyState, error) {
 				event.ArchivedAt = historyTimestamp()
 				archiveBytes += archiveSize
 			} else if ref != "" && archiveBytes+archiveSize > settings.MaxArchiveBytes {
-				_ = os.Remove(ref)
+				_ = a.removeArchive(ref)
 			}
 		}
 		events.Events = append(events.Events, event)
@@ -992,9 +992,12 @@ func (a *App) historyMailboxCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体 JSON 格式无效"})
 		return
 	}
-	address := text(body["address"])
+	address := canonical(text(body["address"]))
 	if address == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "address required"})
+		return
+	}
+	if _, ok := a.register(w, r, address, nil); !ok {
 		return
 	}
 	if err := a.recordMailboxHistory(address, text(body["source"])); err != nil {
@@ -1081,7 +1084,7 @@ func (a *App) historyMailboxDelete(w http.ResponseWriter, r *http.Request) {
 func (a *App) parseHistoryEventMail(event HistoryEvent) (parsedRawMail, error) {
 	var raw []byte
 	if event.ArchiveRef != "" {
-		file, err := os.Open(event.ArchiveRef)
+		file, err := openConfined(a.cfg.HistoryArchiveDir, event.ArchiveRef)
 		if err != nil {
 			return parsedRawMail{}, err
 		}
@@ -1096,7 +1099,15 @@ func (a *App) parseHistoryEventMail(event HistoryEvent) (parsedRawMail, error) {
 			return parsedRawMail{}, err
 		}
 	} else if event.RawRef != "" {
-		raw, _ = os.ReadFile(event.RawRef)
+		file, err := openConfined(a.cfg.MailDataBase, event.RawRef)
+		if err != nil {
+			return parsedRawMail{}, err
+		}
+		defer file.Close()
+		raw, err = io.ReadAll(io.LimitReader(file, 32<<20))
+		if err != nil {
+			return parsedRawMail{}, err
+		}
 	} else {
 		return parsedRawMail{}, errors.New("no raw reference")
 	}
@@ -1234,7 +1245,7 @@ func (a *App) historyMessageDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if archive != "" {
-		_ = os.Remove(archive)
+		_ = a.removeArchive(archive)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1464,7 +1475,7 @@ func (a *App) historyCleanup(w http.ResponseWriter, r *http.Request) {
 		if event.IsTest || event.Classification == "test" {
 			removedEvents++
 			if event.ArchiveRef != "" {
-				_ = os.Remove(event.ArchiveRef)
+				_ = a.removeArchive(event.ArchiveRef)
 			}
 			continue
 		}

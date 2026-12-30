@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/clawpai/mailbucket/internal/app"
+	"github.com/hkxiaoyao/Mailbucket/internal/app"
 )
 
 const masterKey = "test-master-key-123"

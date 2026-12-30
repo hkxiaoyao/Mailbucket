@@ -39,6 +39,9 @@ func (s *SMTPServer) Close() error                       { return s.server.Close
 func (s *SMTPServer) Shutdown(ctx context.Context) error { return s.server.Shutdown(ctx) }
 
 func (a *App) NewSMTPServer(cfg SMTPConfig) (*SMTPServer, error) {
+	if !a.sending {
+		return nil, errors.New("MAILGO_SEND_ENABLED required")
+	}
 	if cfg.Domain == "" {
 		cfg.Domain = a.cfg.MailHost
 	}
@@ -68,14 +71,15 @@ func (a *App) NewSMTPServer(cfg SMTPConfig) (*SMTPServer, error) {
 
 type smtpBackend struct{ app *App }
 
-func (b *smtpBackend) NewSession(_ *smtpd.Conn) (smtpd.Session, error) {
-	return &smtpSession{app: b.app}, nil
+func (b *smtpBackend) NewSession(conn *smtpd.Conn) (smtpd.Session, error) {
+	host, _, _ := net.SplitHostPort(conn.Conn().RemoteAddr().String())
+	return &smtpSession{app: b.app, ip: host}, nil
 }
 
 type smtpSession struct {
 	app           *App
 	authenticated bool
-	key           string
+	key, ip       string
 	master        bool
 	from          string
 	recipients    []string
@@ -95,14 +99,17 @@ func (s *smtpSession) Auth(mechanism string) (sasl.Server, error) {
 }
 
 func (s *smtpSession) authenticate(password string) error {
-	_, ok, master := s.app.keyInfo(password)
-	if !ok {
+	if s.app.take("LOGIN", s.ip, "") > 0 {
+		return smtpd.ErrAuthFailed
+	}
+	c := s.app.byHash(hashOf(password))
+	if c.mode == authNone {
 		return smtpd.ErrAuthFailed
 	}
 	s.authenticated = true
-	s.key = password
-	s.master = master
-	s.app.recordUsage(password, "smtp")
+	s.key = c.fingerprint
+	s.master = c.master
+	s.app.recordUsage(s.key, s.ip)
 	return nil
 }
 
@@ -122,7 +129,7 @@ func (s *smtpSession) Mail(from string, _ *smtpd.MailOptions) error {
 	if !containsString(stringSlice(meta["sending"]), domain) {
 		return smtpPermanent(550, "5.7.1", "relay denied (该域名未配置发件权限)")
 	}
-	if !s.master && !s.app.domainAllowed(s.key, "x@"+domain) {
+	if c := s.app.byHash(s.key); c.mode == authNone || !inScope(c.item, domain) {
 		return smtpPermanent(550, "5.7.1", "relay denied (Key 无此域名权限)")
 	}
 	s.from = from
@@ -159,6 +166,17 @@ func (s *smtpSession) Data(reader io.Reader) error {
 		return smtpPermanent(552, "5.3.4", "message too large")
 	}
 	_, domain, _ := strings.Cut(s.from, "@")
+	c := s.app.byHash(s.key)
+	meta, _ := s.app.loadDomainMeta()
+	if c.mode == authNone || !s.app.allowed(c.item, s.from) || !containsString(stringSlice(meta["sending"]), domain) {
+		return smtpd.ErrAuthFailed
+	}
+	if s.app.take("SEND", s.ip, c.actor()) > 0 {
+		return smtpPermanent(452, "4.7.0", "rate limit reached")
+	}
+	if s.app.audit(c, s.ip, "send", "smtp", "intent", "start", "") != nil {
+		return smtpPermanent(451, "4.3.0", "audit unavailable")
+	}
 	s.app.sendMu.RLock()
 	signer := s.app.dkimSigner
 	sender := s.app.rawSender
@@ -186,6 +204,11 @@ func (s *smtpSession) Data(reader io.Reader) error {
 		s.app.bumpStat("mails_sent", 1)
 		_ = s.app.appendSendLog(newSendLog(s.from, recipient, messageSubject(raw), "ok"))
 	}
+	result := "success"
+	if failed > 0 {
+		result = "failure"
+	}
+	s.app.audit(c, s.ip, "send", "smtp", result, "submission", "")
 	s.Reset()
 	if failed == totalRecipients && failed > 0 {
 		return smtpPermanent(451, "4.4.0", "all deliveries failed")

@@ -31,3 +31,8 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Offline snapshots
+backup/
+snapshot-*/
+audit_events.jsonl

@@ -2,10 +2,10 @@ package app
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
+
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -38,12 +38,10 @@ func (a *App) requireMaster(w http.ResponseWriter, r *http.Request, v1 bool) boo
 }
 
 func (a *App) saveKeys(keys []Key) error {
+	if e := a.fault("keys.write"); e != nil {
+		return e
+	}
 	return atomicWriteJSON(a.cfg.KeysFile, keysDocument{Keys: keys}, 0o600)
-}
-
-func usageHash(key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])[:12]
 }
 
 func (a *App) loadUsage() map[string]usageRow {
@@ -52,7 +50,7 @@ func (a *App) loadUsage() map[string]usageRow {
 
 func keyPayload(key Key, usage *usageRow) map[string]any {
 	out := map[string]any{
-		"id": key.ID, "name": key.Name, "value": key.Value, "created": key.Created,
+		"id": key.ID, "name": key.Name, "addressQuota": key.Quota, "disabled": key.Disabled, "created": key.Created,
 		"domains": key.Domains, "expires_at": key.ExpiresAt,
 		"last_used_at": "", "last_ip": "", "calls": int64(0),
 	}
@@ -72,7 +70,7 @@ func (a *App) listKeys(w http.ResponseWriter, r *http.Request) {
 	usage := a.loadUsage()
 	rows := make([]map[string]any, 0, len(keys))
 	for _, key := range keys {
-		u, ok := usage[usageHash(key.Value)]
+		u, ok := usage[key.Hash[:12]]
 		if ok {
 			rows = append(rows, keyPayload(key, &u))
 		} else {
@@ -91,6 +89,11 @@ func (a *App) createKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体 JSON 格式无效"})
 		return
 	}
+	if !validKeyRequest(body) {
+		deny(w, 400)
+		return
+	}
+	value := "k_" + randomAlphaNum(32)
 	name := text(body["name"])
 	if name == "" {
 		name = "key"
@@ -99,11 +102,11 @@ func (a *App) createKey(w http.ResponseWriter, r *http.Request) {
 	domains := parseDomainList(body["domains"])
 	var expiresAt *float64
 	if days := int(number(body["expires_days"])); days != 0 {
-		value := float64(time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix())
+		value := float64(a.now().Add(time.Duration(days) * 24 * time.Hour).Unix())
 		expiresAt = &value
 	}
 	key := Key{
-		ID: randomHex(6), Name: name, Value: "k_" + randomAlphaNum(32),
+		ID: randomHex(6), Name: name, Hash: hashOf(value), Algorithm: "sha256", Version: 1, Quota: int(number(body["addressQuota"])),
 		Created: time.Now().Format("2006-01-02 15:04"), Domains: domains, ExpiresAt: expiresAt,
 	}
 	keys := a.loadKeys()
@@ -112,7 +115,9 @@ func (a *App) createKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存 key 失败"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": keyPayload(key, nil)})
+	payload := keyPayload(key, nil)
+	payload["value"] = value
+	writeJSON(w, 200, map[string]any{"ok": true, "key": payload})
 }
 
 func (a *App) updateKey(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +130,11 @@ func (a *App) updateKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体 JSON 格式无效"})
 		return
 	}
+	if !validKeyRequest(body) {
+		deny(w, 400)
+		return
+	}
+	var value string
 	keys := a.loadKeys()
 	for i := range keys {
 		if keys[i].ID != kid {
@@ -134,17 +144,25 @@ func (a *App) updateKey(w http.ResponseWriter, r *http.Request) {
 			keys[i].Name = truncateRunes(text(body["name"]), 32)
 		}
 		if boolValue(body["reset"]) {
-			keys[i].Value = "k_" + randomAlphaNum(32)
+			value = "k_" + randomAlphaNum(32)
+			keys[i].Hash = hashOf(value)
+			keys[i].Version++
 		}
 		if _, ok := body["domains"]; ok {
 			keys[i].Domains = parseDomainList(body["domains"])
+			keys[i].Version++
+			keys[i].Disabled = false
+		}
+		if _, ok := body["addressQuota"]; ok {
+			keys[i].Quota = int(number(body["addressQuota"]))
 		}
 		if _, ok := body["expires_days"]; ok {
+			keys[i].Version++
 			days := int(number(body["expires_days"]))
 			if days == 0 {
 				keys[i].ExpiresAt = nil
 			} else {
-				value := float64(time.Now().Add(time.Duration(days) * 24 * time.Hour).Unix())
+				value := float64(a.now().Add(time.Duration(days) * 24 * time.Hour).Unix())
 				keys[i].ExpiresAt = &value
 			}
 		}
@@ -152,7 +170,11 @@ func (a *App) updateKey(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存 key 失败"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": keyPayload(keys[i], nil)})
+		payload := keyPayload(keys[i], nil)
+		if value != "" {
+			payload["value"] = value
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "key": payload})
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "key 不存在"})
@@ -163,6 +185,8 @@ func (a *App) deleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kid := r.PathValue("kid")
+	a.accountMu.Lock()
+	defer a.accountMu.Unlock()
 	old := a.loadKeys()
 	keys := make([]Key, 0, len(old))
 	for _, key := range old {
@@ -170,11 +194,40 @@ func (a *App) deleteKey(w http.ResponseWriter, r *http.Request) {
 			keys = append(keys, key)
 		}
 	}
-	if err := a.saveKeys(keys); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存 key 失败"})
+	if len(keys) == len(old) {
+		deny(w, 404)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	// Retain the active address for the administrator without a dangling key reference.
+	d, e := a.ledger()
+	if e != nil {
+		unavailable(w)
+		return
+	}
+	t, e := a.tokenState()
+	if e != nil {
+		unavailable(w)
+		return
+	}
+	actor := "key:" + kid
+	for _, owners := range d.Addresses {
+		if owners[actor] {
+			delete(owners, actor)
+			if len(owners) == 0 {
+				owners["master"] = true
+			}
+		}
+	}
+	for id, c := range t.Active {
+		if c.Issuer == actor {
+			delete(t.Active, id)
+		}
+	}
+	if a.saveTokens(t) != nil || a.saveAddresses(d) != nil || a.saveKeys(keys) != nil {
+		unavailable(w)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (a *App) apiDomainsStatus(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +258,8 @@ func (a *App) apiDomainsStatus(w http.ResponseWriter, r *http.Request) {
 			for _, field := range []string{"valid", "mx_ok", "wild_ok", "mx", "wildcard_mx"} {
 				row[field] = h[field]
 			}
-			delete(row, "pending")
+			row["pending"] = !a.verified(domain)
+			row["verified"] = a.verified(domain)
 		}
 		rows = append(rows, row)
 	}
@@ -239,12 +293,15 @@ func (a *App) apiDomainToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	_, hasEnabled := body["enabled"]
 	_, hasSending := body["sending"]
-	if !hasEnabled && !hasSending {
+	_, enabledOK := body["enabled"].(bool)
+	_, sendingOK := body["sending"].(bool)
+	if hasEnabled && !enabledOK || hasSending && !sendingOK || !hasEnabled && !hasSending {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少参数（enabled 或 sending）"})
 		return
 	}
 
 	enabled := stringSet(stringSlice(meta["enabled"]))
+	suspended := stringSet(stringSlice(meta["suspended"]))
 	if _, exists := meta["enabled"]; !exists {
 		enabled = stringSet(all)
 	}
@@ -253,18 +310,32 @@ func (a *App) apiDomainToggle(w http.ResponseWriter, r *http.Request) {
 		if boolValue(body["enabled"]) {
 			enabled[domain] = struct{}{}
 		} else {
+			if a.invalidateDomain(domain, false) != nil {
+				unavailable(w)
+				return
+			}
 			delete(enabled, domain)
+			suspended[domain] = struct{}{}
 			delete(sending, domain)
 		}
 	}
 	if hasSending {
 		if boolValue(body["sending"]) {
+			_, health, _ := a.activeDomains()
+			if !a.verified(domain) || !boolAny(health[domain]["mx_ok"]) {
+				deny(w, 403)
+				return
+			}
 			sending[domain] = struct{}{}
 			enabled[domain] = struct{}{}
 		} else {
 			delete(sending, domain)
 		}
 	}
+	if hasString(enabled, domain) {
+		delete(suspended, domain)
+	}
+	meta["suspended"] = sortedStrings(suspended)
 	meta["enabled"] = sortedStrings(enabled)
 	meta["sending"] = sortedStrings(sending)
 	if err := atomicWriteJSON(a.cfg.DomainsFile, meta, 0o600); err != nil {
@@ -291,7 +362,10 @@ func (a *App) apiDomainDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "域名不在列表中: " + domain})
 		return
 	}
-	_ = copyFile(a.cfg.DomainsFile, a.cfg.DomainsFile+".bak_"+time.Now().Format("20060102150405"), 0o600)
+	if a.invalidateDomain(domain, true) != nil {
+		unavailable(w)
+		return
+	}
 	all = removeDomain(all, domain)
 	meta["domains"] = all
 	if _, exists := meta["enabled"]; exists {
@@ -310,11 +384,16 @@ func (a *App) apiDomainDelete(w http.ResponseWriter, r *http.Request) {
 		filtered := removeDomain(keys[i].Domains, domain)
 		if len(filtered) != len(keys[i].Domains) {
 			keys[i].Domains = filtered
+			keys[i].Version++
+			keys[i].Disabled = len(filtered) == 0
 			changed = true
 		}
 	}
 	if changed {
-		_ = a.saveKeys(keys)
+		if a.saveKeys(keys) != nil {
+			unavailable(w)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": map[string]any{"removed": domain, "domains": all}})
 }
@@ -329,7 +408,7 @@ func (a *App) auditOverview(w http.ResponseWriter, r *http.Request) {
 	usage := a.loadUsage()
 	keyRows := make([]map[string]any, 0, len(keys))
 	for _, key := range keys {
-		u := usage[usageHash(key.Value)]
+		u := usage[key.Hash[:12]]
 		keyRows = append(keyRows, map[string]any{
 			"id": key.ID, "name": key.Name, "created": key.Created,
 			"last_used_at": u.LastUsedAt, "calls": u.Count,
@@ -378,7 +457,7 @@ func (a *App) v1OpenAPIJSON(w http.ResponseWriter, _ *http.Request) {
 func (a *App) v1ErrorCodes(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"codes": []string{
 		"unauthorized", "forbidden", "not_found", "bad_domain", "bad_local", "bad_subdomain",
-		"missing_address", "no_domains", "quota_exhausted", "method_not_allowed",
+		"missing_address", "no_domains", "quota_exceeded", "rate_limited", "method_not_allowed",
 	}}})
 }
 func (a *App) v1OpenAPIYAML(w http.ResponseWriter, _ *http.Request) {
@@ -490,7 +569,14 @@ func atomicWriteJSON(path string, value any, mode os.FileMode) error {
 	enc.SetIndent("", " ")
 	enc.SetEscapeHTML(false)
 	if err = enc.Encode(value); err == nil {
-		err = file.Sync()
+		info, statErr := file.Stat()
+		if statErr != nil {
+			err = statErr
+		} else if info.Size() > fileLimit {
+			err = errors.New("state exceeds size limit")
+		} else {
+			err = file.Sync()
+		}
 	}
 	closeErr := file.Close()
 	if err == nil {
@@ -502,32 +588,7 @@ func atomicWriteJSON(path string, value any, mode os.FileMode) error {
 	if err = os.Rename(tmpPath, path); err != nil {
 		return err
 	}
-	if dir, openErr := os.Open(filepath.Dir(path)); openErr == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
-	}
-	return os.Chmod(path, mode)
-}
-
-func copyFile(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	_, cpErr := io.Copy(out, in)
-	if cpErr == nil {
-		cpErr = out.Sync()
-	}
-	closeErr := out.Close()
-	if cpErr != nil {
-		return cpErr
-	}
-	return closeErr
+	return syncDir(filepath.Dir(path))
 }
 
 func sysInfo() map[string]any {
@@ -587,5 +648,3 @@ func sortedMapKeys[V any](m map[string]V) []string {
 	sort.Strings(keys)
 	return keys
 }
-
-var _ = fmt.Sprintf

@@ -1,4 +1,4 @@
-module github.com/clawpai/mailbucket
+module github.com/hkxiaoyao/Mailbucket
 
 go 1.26.0
 

@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -14,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/clawpai/mailbucket/internal/app"
+	"github.com/hkxiaoyao/Mailbucket/internal/app"
 )
 
 type options struct {
@@ -34,8 +33,6 @@ type options struct {
 	dkimKeyFile         string
 	dkimSelector        string
 	uiFile              string
-	proxyFile           string
-	proxyGatewayAddr    string
 	mailDataBase        string
 	historyArchiveDir   string
 	mailboxHistoryFile  string
@@ -50,6 +47,21 @@ type options struct {
 
 func main() {
 	opt := parseFlags()
+	switch opt.mode {
+	case "preflight", "backup", "migrate", "restore":
+		if err := app.Offline(opt.mode, envOr("MAILGO_DATA_DIR", "./data"), envOr("MAILGO_BACKUP_DIR", "./backup")); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("检查完成，请核对 TXT 和监听登记，旧投递记录不能还原监听。")
+		return
+	case "smtp", "all":
+		if os.Getenv("MAILGO_SEND_ENABLED") != "true" {
+			log.Fatal("MAILGO_SEND_ENABLED=true required")
+		}
+	case "http":
+	default:
+		log.Fatal("unknown mode")
+	}
 	cfg := app.Config{
 		ListenAddr:            opt.httpAddr,
 		EnvFile:               opt.envFile,
@@ -70,11 +82,10 @@ func main() {
 		DKIMKeyFile:           opt.dkimKeyFile,
 		DKIMSelector:          opt.dkimSelector,
 		UIFile:                opt.uiFile,
-		ProxyFile:             opt.proxyFile,
 		MailDataBase:          opt.mailDataBase,
 		InbucketURL:           opt.inbucketURL,
 		MailHost:              opt.mailHost,
-		DisableJobs:           opt.mode == "smtp",
+		RequireMigratedKeys:   true, DisableJobs: opt.mode == "smtp",
 	}
 	application, err := app.New(cfg)
 	if err != nil {
@@ -108,27 +119,6 @@ func main() {
 				err = nil
 			}
 			errorsCh <- err
-		}()
-	}
-
-	// 随机代理网关（HTTP 正向代理，NewAPI 每连接随机选上游节点）
-	var gatewayListener net.Listener
-	if opt.mode == "all" || opt.mode == "http" {
-		gwLn, err := net.Listen("tcp", opt.proxyGatewayAddr)
-		if err != nil {
-			log.Fatalf("代理网关监听失败: %v", err)
-		}
-		gatewayListener = gwLn
-		go func() {
-			log.Printf("随机代理网关监听 %s", opt.proxyGatewayAddr)
-			for {
-				conn, err := gwLn.Accept()
-				if err != nil {
-					errorsCh <- err
-					return
-				}
-				go application.HandleGatewayConn(conn)
-			}
 		}()
 	}
 
@@ -174,9 +164,6 @@ func main() {
 	if smtpListener != nil {
 		_ = smtpListener.Close()
 	}
-	if gatewayListener != nil {
-		_ = gatewayListener.Close()
-	}
 	if err := application.Close(); err != nil {
 		log.Printf("状态刷盘失败: %v", err)
 	}
@@ -184,9 +171,9 @@ func main() {
 
 func parseFlags() options {
 	var opt options
-	flag.StringVar(&opt.mode, "mode", envOr("MAILGO_MODE", "all"), "运行模式: all/http/smtp")
+	flag.StringVar(&opt.mode, "mode", envOr("MAILGO_MODE", "http"), "运行模式: http/all/smtp/preflight/backup/migrate/restore")
 	flag.StringVar(&opt.httpAddr, "http-addr", envOr("MAILGO_HTTP_ADDR", "127.0.0.1:8090"), "HTTP 监听地址")
-	flag.StringVar(&opt.smtpAddr, "smtp-addr", envOr("MAILGO_SMTP_ADDR", "0.0.0.0:465"), "SMTP TLS 监听地址")
+	flag.StringVar(&opt.smtpAddr, "smtp-addr", envOr("MAILGO_SMTP_ADDR", "127.0.0.1:465"), "SMTP TLS 监听地址")
 	flag.StringVar(&opt.envFile, "env-file", envOr("MAILGO_ENV_FILE", "./data/mailbucket.env"), "主密码 env 文件")
 	flag.StringVar(&opt.keysFile, "keys-file", envOr("MAILGO_KEYS_FILE", "./data/keys.json"), "Key 数据")
 	flag.StringVar(&opt.domainsFile, "domains-file", envOr("MAILGO_DOMAINS_FILE", "./data/domains.json"), "域名数据")
@@ -205,18 +192,12 @@ func parseFlags() options {
 	flag.StringVar(&opt.dkimKeyFile, "dkim-key-file", envOr("MAILGO_DKIM_KEY_FILE", "./data/dkim/private.pem"), "DKIM 私钥")
 	flag.StringVar(&opt.dkimSelector, "dkim-selector", envOr("MAILGO_DKIM_SELECTOR", "dkim"), "DKIM selector")
 	flag.StringVar(&opt.uiFile, "ui-file", envOr("MAILGO_UI_FILE", "./prod/new_index.html"), "UI HTML 文件")
-	flag.StringVar(&opt.proxyFile, "proxy-file", envOr("MAILGO_PROXY_FILE", "./data/proxy_pool.json"), "代理池数据")
-	flag.StringVar(&opt.proxyGatewayAddr, "proxy-gateway-addr", envOr("MAILGO_PROXY_GATEWAY_ADDR", "0.0.0.0:8081"), "随机代理网关监听地址")
-	flag.StringVar(&opt.mailDataBase, "mail-data", envOr("MAILGO_MAIL_DATA", "./data/inbucket/mail"), "Inbucket 邮件数据目录")
+	flag.StringVar(&opt.mailDataBase, "mail-data", envOr("MAILGO_MAIL_DATA", "./data/inbucket-full/mail"), "Inbucket 邮件数据目录")
 	flag.StringVar(&opt.inbucketURL, "inbucket-url", envOr("MAILGO_INBUCKET_URL", "http://127.0.0.1:9000"), "Inbucket API")
 	flag.StringVar(&opt.mailHost, "mail-host", envOr("MAILGO_MAIL_HOST", "mail.example.com"), "邮件主机名")
 	flag.StringVar(&opt.certFile, "cert-file", envOr("MAILGO_CERT_FILE", "./data/tls/fullchain.pem"), "TLS 证书")
 	flag.StringVar(&opt.certKeyFile, "cert-key-file", envOr("MAILGO_CERT_KEY_FILE", "./data/tls/privkey.pem"), "TLS 私钥")
 	flag.Parse()
-	if opt.mode != "all" && opt.mode != "http" && opt.mode != "smtp" {
-		fmt.Fprintf(os.Stderr, "未知 mode: %s\n", opt.mode)
-		os.Exit(2)
-	}
 	return opt
 }
 

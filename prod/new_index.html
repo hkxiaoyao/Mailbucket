@@ -2118,7 +2118,7 @@ button {
           <textarea class="textarea" id="sendBody" placeholder="邮件正文…"></textarea>
         </div>
         <div class="toolbar" style="margin-top:16px">
-          <button class="btn btn-primary" id="sendBtn" onclick="sendMail()">发送邮件</button>
+          <button class="btn btn-primary" id="sendBtn" disabled onclick="sendMail()">发件已禁用</button>
           <span id="sendResult" style="color:var(--muted);font-size:12.5px;font-weight:600"></span>
         </div>
       </div>
@@ -2405,28 +2405,6 @@ button {
 
       <div class="card">
         <div class="card-head">
-          <i class="head-bar green"></i>
-          <div>
-            <h2>代理池</h2>
-            <p>NewAPI 随机代理源 · 网关每连接随机转发一个节点</p>
-          </div>
-        </div>
-        <div class="settings-row" style="border-bottom:0">
-          <div class="settings-label" id="proxyStatus">
-            加载中…
-            <small>代理池中的节点不在此展示</small>
-          </div>
-        </div>
-        <div class="toolbar" style="margin-top:8px">
-          <button class="btn btn-secondary btn-sm" onclick="proxyImportFile()">📄 导入 TXT</button>
-          <button class="btn btn-secondary btn-sm" onclick="proxyImportPaste()">📋 批量粘贴</button>
-          <button class="btn btn-danger-ghost btn-sm" onclick="proxyClear()">🗑 清空</button>
-          <input type="file" id="proxyFileInput" accept=".txt,text/plain" style="display:none" onchange="proxyImportFileSelected()">
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
           <i class="head-bar"></i>
           <div>
             <h2>关于</h2>
@@ -2468,11 +2446,31 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 function getMailboxAddress() { return localStorage.getItem(MA) || ''; }
-function setMailboxAddress(x) { localStorage.setItem(MA, x); }
-function getKey() { return localStorage.getItem(K) || ''; }
-function setKey(x) { localStorage.setItem(K, x); }
-function getMailbox() { return localStorage.getItem(M) || ''; }
-function setMailbox(x) { localStorage.setItem(M, x); }
+function setMailboxAddress(x) {
+  reqSeq++;
+  refreshBusy = false;
+  MAILS = [];
+  SEL.clear();
+  closeDetail();
+  $('batchBar').style.display = 'none';
+  $('mailDetail').innerHTML = '';
+  localStorage.setItem(MA, x);
+  renderMail();
+}
+let csrf = '', epoch = 0;
+for (const store of [localStorage,sessionStorage]) {
+  store.removeItem(K);
+  store.removeItem(M);
+}
+function getMailbox() { return getMailboxAddress().trim().toLowerCase(); }
+function mailURL(address,id) {
+  return '/v1/messages' + (id ? '/' + encodeURIComponent(id) : '') + '?address=' + encodeURIComponent(address);
+}
+function toMail(m) {
+  const addr = v => v?.address || v?.name || v;
+  return {...m, from:addr(m.from), to:(m.to||[]).map(addr), date:m.createdAt,
+    body:{text:m.text || '',html:m.html?.[0] || ''}};
+}
 
 function toast(msg, type = '') {
   const t = $('toast');
@@ -2486,7 +2484,7 @@ function toast(msg, type = '') {
 function fmtTime(x) {
   if (!x) return '';
   const d = new Date(x);
-  if (isNaN(d.getTime())) return x;
+  if (isNaN(d.getTime())) return '';
   return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
@@ -2517,23 +2515,22 @@ function markRead(p, id) {
   localStorage.setItem(R, JSON.stringify(x));
 }
 
-function api(path, opts = {}) {
-  const o = {
-    ...opts,
-    headers: {
-      'X-API-Key': getKey(),
-      ...(opts.headers || {})
-    }
-  };
-  return fetch(path, o).then(async r => {
-    if (r.status === 401) {
-      logout(true);
-      throw Error('认证已失效');
-    }
-    if (!r.ok) throw Error('请求失败 ' + r.status);
-    const ct = r.headers.get('content-type') || '';
-    return ct.includes('json') ? r.json() : r;
-  });
+async function sessionFetch(path, opts = {}) {
+  const generation = epoch;
+  const r = await fetch(path, {...opts, credentials:'same-origin', cache:'no-store',
+    headers:{...opts.headers,'X-CSRF-Token':csrf}});
+  if (generation !== epoch && path !== '/logout') throw Error('会话已切换');
+  if (r.status === 401) { clearSession(); throw Error('认证已失效'); }
+  return r;
+}
+async function api(path, opts = {}) {
+  const r = await sessionFetch(path,opts);
+  if (r.status === 429) {
+    const data = await r.json();
+    throw Error(data.errorCode === 'quota_exceeded' ? '地址已满，请先注销不用的地址' : '请求过多，请稍后重试');
+  }
+  if (!r.ok) throw Error('请求失败 ' + r.status);
+  return (r.headers.get('content-type')||'').includes('json') ? r.json() : r;
 }
 
 function confirmUI({ title = '确认操作', message = '', icon = '⌫', confirmText = '确认', danger = true }) {
@@ -2674,7 +2671,7 @@ function showView(v) {
   if (v === 'settings') {
     renderStats();
     loadWebhooks();
-    proxyLoadStatus();
+
   }
   if (v === 'api') renderApiDoc();
 }
@@ -2690,9 +2687,10 @@ async function doLogin() {
   b.disabled = true;
   b.textContent = '验证中…';
   try {
-    const r = await fetch('/auth', { headers: { 'X-API-Key': p } });
+    $('loginPwd').value = '';
+    const r = await fetch('/auth', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({password:p}) });
     if (!r.ok) throw Error(r.status === 401 ? '密码错误' : '服务暂不可用');
-    setKey(p);
+    await startSession(r);
     $('loginOverlay').style.display = 'none';
     $('mainApp').style.display = 'flex';
     init();
@@ -2706,7 +2704,22 @@ async function doLogin() {
   }
 }
 
-function logout(silent = false) {
+function clearSession() {
+  epoch++;
+  csrf = '';
+  reqSeq++;
+  IS_MASTER = false;
+  stopRecentLive();
+  stopDomainsAuto();
+  _recentCache = [];
+  for (const key of Object.keys(COPY_CACHE)) delete COPY_CACHE[key];
+  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','domainGrid','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
+    if ($(id)) $(id).innerHTML = '';
+  }
+  for (const field of document.querySelectorAll('#mainApp input:not([type=checkbox]), #mainApp textarea')) field.value = '';
+  $('addrText').textContent = '';
+  $('addrText').dataset.addr = '';
+  $('confirmMask').style.display = 'none';
   localStorage.removeItem(K);
   localStorage.removeItem(MA);
   if (autoTimer) clearInterval(autoTimer);
@@ -2719,7 +2732,22 @@ function logout(silent = false) {
   $('loginOverlay').style.display = 'grid';
   $('mainApp').style.display = 'none';
   $('loginPwd').value = '';
-  if (!silent) toast('已退出', 'ok');
+  autoTimer = null;
+}
+async function logout() {
+  const request = sessionFetch('/logout', {method:'POST'});
+  clearSession();
+  try {
+    const r = await request;
+    if (!r.ok && r.status !== 401) throw Error();
+    toast('已退出','ok');
+  } catch { toast('服务端退出失败，请清除站点 Cookie','err'); }
+}
+async function startSession(response) {
+  const data = await response.json();
+  csrf = data.csrfToken;
+  IS_MASTER = !!data.master;
+  $('credType').textContent = IS_MASTER ? '主密码' : '子 Key · 受限模式';
 }
 
 async function loadDomains(force = false) {
@@ -2727,7 +2755,9 @@ async function loadDomains(force = false) {
   try {
     const d = await api('/api/domains');
     DOMAINS = d.domains || [];
-    SENDING = d.sending || [];
+    SENDING = d.sendEnabled ? d.sending || [] : [];
+    $('sendBtn').disabled = !SENDING.length;
+    $('sendBtn').textContent = SENDING.length ? '发送邮件' : '发件已禁用';
     apiCacheAt = Date.now();
     const inv = d.invalid || [];
     $('navDomains').textContent = DOMAINS.length;
@@ -2787,7 +2817,7 @@ function addHistory(a) {
 function renderHistory() {
   const g = $('historyGrid'), h = readJson(H, []);
   if (!g) return;
-  g.innerHTML = h.length ? h.map(a => `<button class="quick-btn" title="${esc(a)}" onclick="useHistory('${esc(a)}')">${esc(a)}</button>`).join('') : '<div style="color:var(--dim);font-size:12px">还没有生成记录</div>';
+  g.innerHTML = h.length ? h.map(a => `<button class="quick-btn" title="${esc(a)}" data-address="${esc(a)}" onclick="useHistory(this.dataset.address)">${esc(a)}</button>`).join('') : '<div style="color:var(--dim);font-size:12px">还没有生成记录</div>';
 }
 
 function clearHistory() {
@@ -2846,23 +2876,12 @@ async function useAddr() {
     toast('请先生成邮箱', 'err');
     return;
   }
-  setMailbox(p);
-  setMailboxAddress(a);
   try {
-    const r = await fetch('/api/wh/watch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
-      body: JSON.stringify({ address: a })
-    });
-    if (!r.ok) throw Error('收件监听注册失败');
-  } catch {
-    toast('收件监听注册失败，请重试', 'warn');
-    return;
-  }
-  await syncHistoryMailbox(a, 'ui');
+    await api('/v1/accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address:a})});
+  } catch (e) { toast(e.message,'warn'); return; }
+  setMailboxAddress(a.toLowerCase());
   SEL.clear();
   $('batchBar').style.display = 'none';
-  refresh(true);
   showView('inbox');
   toast('已设为收件箱', 'ok');
 }
@@ -2900,9 +2919,9 @@ async function refresh(force = false) {
   const full = getMailboxAddress();
   $('curMailbox').innerHTML = '<strong>' + esc(full || p + ' @ …') + '</strong><small>正在读取邮件…</small>';
   try {
-    const a = await api('/api/v1/mailbox/' + encodeURIComponent(p));
+    const a = await api(mailURL(p)+'&limit=200');
     if (seq !== reqSeq || p !== getMailbox()) return;
-    MAILS = Array.isArray(a) ? a : [];
+    MAILS = (a.data.messages || []).map(toMail);
     $('curMailbox').innerHTML = '<strong>' + esc(full || p + ' @ 邮箱前缀') + '</strong><small>' + MAILS.length + ' 封邮件 · 邮件自动清理</small>';
     renderMail();
   } catch (e) {
@@ -2964,7 +2983,7 @@ async function openDetail(id) {
   $('mailDetail').style.display = 'block';
   $('mailDetail').innerHTML = '<div class="skeleton"></div>';
   try {
-    const m = await api('/api/v1/mailbox/' + encodeURIComponent(p) + '/' + encodeURIComponent(id));
+    const m = toMail((await api(mailURL(p,id))).data);
     if (DETAIL_ID !== id || p !== getMailbox()) return;
     markRead(p, id);
     const text = m.body?.text || '', html = m.body?.html || '', c = codeOf({ ...m, body: { text } });
@@ -2998,9 +3017,10 @@ async function openDetail(id) {
       <div id="bodyText" class="body-pane">${esc(text) || '（空内容）'}</div>
       <iframe id="bodyHtml" class="body-frame" sandbox="" style="display:none"></iframe>
     `;
-    if (html) $('bodyHtml').srcdoc = html;
+    if (html) $('bodyHtml').srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">` + html;
     renderMail();
   } catch (e) {
+    if (DETAIL_ID !== id || p !== getMailbox()) return;
     $('mailDetail').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
   }
 }
@@ -3033,7 +3053,9 @@ function copyStored(id) {
 
 async function showSource(id) {
   try {
-    const r = await api('/v1/sources/' + encodeURIComponent(id) + '?address=' + encodeURIComponent(getMailbox()));
+    const addr = getMailbox();
+    const r = await api('/v1/sources/' + encodeURIComponent(id) + '?address=' + encodeURIComponent(addr));
+    if (getMailbox() !== addr || (DETAIL_ID && DETAIL_ID !== id)) return;
     const x = typeof r === 'string' ? r : (r.data?.data || r.data || r);
     $('bodyText').style.display = 'block';
     $('bodyHtml').style.display = 'none';
@@ -3045,9 +3067,10 @@ async function showSource(id) {
 }
 
 async function deleteMail(id) {
+  const addr = getMailbox();
   if (!await confirmUI({ title: '删除邮件', message: '删除后无法恢复。确定删除这封邮件吗？', icon: '⌫', confirmText: '删除', danger: true })) return;
   try {
-    await api('/api/v1/mailbox/' + encodeURIComponent(getMailbox()) + '/' + encodeURIComponent(id), { method: 'DELETE' });
+    await api(mailURL(addr,id), { method: 'DELETE' });
     closeDetail();
     toast('邮件已删除', 'ok');
     refresh(true);
@@ -3062,21 +3085,28 @@ function clearSel() {
 }
 
 async function batchDel() {
+  const addr = getMailbox();
   const ids = [...SEL];
   if (!ids.length) return;
   if (!await confirmUI({ title: '删除选中邮件', message: '将删除选中的 ' + ids.length + ' 封邮件，操作不可恢复。', icon: '⌫', confirmText: '删除 ' + ids.length + ' 封', danger: true })) return;
-  await Promise.all(ids.map(id => api('/api/v1/mailbox/' + encodeURIComponent(getMailbox()) + '/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {})));
-  SEL.clear();
+  const results = await Promise.allSettled(ids.map(id => api(mailURL(addr,id), {method:'DELETE'})));
+  if (addr !== getMailbox()) return;
+  const failed = ids.filter((_,i)=>results[i].status === 'rejected');
+  SEL = new Set(failed);
+  $('batchBar').style.display = failed.length ? 'flex' : 'none';
+  $('selCount').textContent = failed.length;
   closeDetail();
-  toast('已删除选中邮件', 'ok');
-  refresh(true);
+  await refresh(true);
+  if (failed.length) toast('删除失败 ' + failed.join(', '), 'err');
+  else toast('已删除选中邮件', 'ok');
 }
 
 async function clearAll() {
+  const addr = getMailbox();
   if (!getMailbox() || !MAILS.length) return;
   if (!await confirmUI({ title: '清空当前收件箱', message: '将删除当前邮箱中的全部 ' + MAILS.length + ' 封邮件，操作不可恢复。', icon: '⌫', confirmText: '清空全部', danger: true })) return;
   try {
-    await api('/api/v1/mailbox/' + encodeURIComponent(getMailbox()), { method: 'DELETE' });
+    await api(mailURL(addr), { method: 'DELETE' });
     closeDetail();
     toast('收件箱已清空', 'ok');
     refresh(true);
@@ -3087,8 +3117,8 @@ async function clearAll() {
 
 async function loadSendLog() {
   try {
-    const r = await fetch('/send/log', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/send/log', { headers: {} });
+    if (r.status === 403) {
       $('sendLog').innerHTML = '<div class="empty">发件记录仅主密码可查看</div>';
       return;
     }
@@ -3134,13 +3164,13 @@ async function sendMail() {
   b.disabled = true;
   b.textContent = '发送中…';
   try {
-    const r = await fetch('/send', {
+    const r = await sessionFetch('/send', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ to, subject, text, from_domain, from_prefix })
     });
     const d = await r.json().catch(() => ({}));
-    if (r.status === 401) {
+    if (r.status === 403) {
       $('sendResult').textContent = '仅主密码可发件';
       toast('仅主密码可发件', 'err');
       return;
@@ -3159,11 +3189,22 @@ async function sendMail() {
   }
 }
 
+async function domainTXT(domain, action) {
+  if (action==='challenge' && !await confirmUI({title:'生成 TXT',message:'当前验证及旧令牌将失效。请更新 DNS 后重新验证。'})) return;
+  try {
+    const d = await api('/api/domains/'+encodeURIComponent(domain)+'/'+action,{method:'POST'});
+    if (action==='challenge') window.prompt('请在 '+d.data.name+' 添加 TXT 记录',d.data.value);
+    else toast('验证成功','ok');
+  } catch(e) { toast(e.message,'err'); }
+  await loadDomains(true);
+  renderDomains();
+}
+
 async function renderDomains(silent = false) {
   const g = $('domainGrid');
   let rows = null, checkedAt = '';
   try {
-    const r = await fetch('/api/domains/status', { headers: { 'X-API-Key': getKey() } });
+    const r = await sessionFetch('/api/domains/status', { headers: {} });
     if (r.status === 200) {
       const d = await r.json();
       rows = d.data || [];
@@ -3173,7 +3214,7 @@ async function renderDomains(silent = false) {
 
   if (rows) {
     g.innerHTML = rows.map(r => {
-      const ok = r.valid === true, pending = r.valid == null;
+      const ok = r.mx_ok && r.verified, pending = r.valid == null;
       const c = pending ? 'var(--amber)' : ok ? 'var(--green)' : 'var(--red)';
       return `
         <div class="domain-card ${ok ? '' : 'invalid'} ${r.enabled === false ? 'disabled' : ''}">
@@ -3181,6 +3222,7 @@ async function renderDomains(silent = false) {
           <div class="domain-status" style="color:${c}">
             <i class="dot" style="background:${c};box-shadow:none"></i>
             ${r.enabled === false ? '<span style="color:var(--dim)">已停用</span>' : pending ? '检测中' : ok ? '有效' : '无效'}
+            · TXT ${r.verified ? '已验证' : '待验证'}
             · MX ${pending ? '…' : (r.mx_ok ? '✓' : '×')}
             · 通配 ${pending ? '…' : (r.wild_ok ? '✓' : '×')}
             · 发件 ${r.sending ? '✓' : '✗'}
@@ -3190,7 +3232,8 @@ async function renderDomains(silent = false) {
           </div>
           <div class="domain-actions">
             ${r.enabled === false ? '' : (ok ? `<button class="btn btn-secondary btn-sm" onclick="genForDomain('${esc(r.domain)}')">生成地址</button>` : '<button class="btn btn-secondary btn-sm" disabled>不可用</button>')}
-            <button class="btn btn-ghost btn-sm" onclick="copyTextSafe('${esc(r.domain)}')">复制</button>
+            <button class="btn btn-ghost btn-sm" onclick="domainTXT('${esc(r.domain)}','challenge')">生成 TXT</button>
+            <button class="btn btn-ghost btn-sm" onclick="domainTXT('${esc(r.domain)}','verify')">验证 TXT</button>
             <button class="btn ${r.enabled === false ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="toggleDomain('${esc(r.domain)}',${r.enabled !== false})">${r.enabled === false ? '启用' : '停用'}</button>
             ${r.enabled === false ? '' : `<button class="btn btn-ghost btn-sm" onclick="toggleSend('${esc(r.domain)}',${r.sending !== false})">${r.sending ? '停发' : '发件'}</button>`}
             <button class="btn btn-danger-ghost btn-sm" onclick="deleteDomain('${esc(r.domain)}')">删除</button>
@@ -3219,8 +3262,8 @@ async function refreshDomainHealth() {
   b.disabled = true;
   b.textContent = '检测中…';
   try {
-    const r = await fetch('/api/audit/health', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/audit/health', { headers: {} });
+    if (r.status === 403) {
       toast('仅主密码可检测', 'err');
       return;
     }
@@ -3246,12 +3289,12 @@ async function toggleSend(d, off) {
     danger: off
   })) return;
   try {
-    const r = await fetch('/api/domains/' + encodeURIComponent(d), {
+    const r = await sessionFetch('/api/domains/' + encodeURIComponent(d), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sending: !off })
     });
-    if (r.status === 401) {
+    if (r.status === 403) {
       toast('仅主密码可操作', 'err');
       return;
     }
@@ -3285,12 +3328,12 @@ async function toggleDomain(d, disable) {
     danger: disable
   })) return;
   try {
-    const r = await fetch('/api/domains/' + encodeURIComponent(d), {
+    const r = await sessionFetch('/api/domains/' + encodeURIComponent(d), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: !disable })
     });
-    if (r.status === 401) {
+    if (r.status === 403) {
       toast('仅主密码可操作', 'err');
       return;
     }
@@ -3323,8 +3366,8 @@ async function deleteDomain(d) {
 
 async function loadKeys() {
   try {
-    const r = await fetch('/api/keys', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/keys', { headers: {} });
+    if (r.status === 403) {
       IS_MASTER = false;
       $('keyForm').style.display = 'none';
       $('keyPermHint').textContent = '子 Key 模式 · 仅可调用 API 收信';
@@ -3341,10 +3384,9 @@ async function loadKeys() {
     $('keyList').innerHTML = d.keys?.length ? d.keys.map(k => `
       <div class="key-row">
         <div class="key-name">${esc(k.name)}</div>
-        <div class="key-value">${esc(k.value)}</div>
+        <div class="key-value">${esc(k.id)}</div>
         <div class="key-meta">${esc(k.created)}${k.last_used_at ? ' · 最近 ' + esc(k.last_used_at) : ' · 未使用'}${k.calls ? ' · ' + k.calls + ' 次' : ''}${k.domains?.length ? ' · 限 ' + esc(k.domains.join(',')) : ''}${fmtExpiry(k.expires_at)}</div>
         <div class="row-actions">
-          <button class="icon-btn" title="复制" onclick="copyTextSafe('${esc(k.value)}')">⧉</button>
           <button class="icon-btn" title="重置" onclick="resetKey('${esc(k.id)}')">↻</button>
           <button class="icon-btn" title="改名" onclick="renameKey('${esc(k.id)}')">✎</button>
           <button class="icon-btn" title="删除" onclick="deleteKey('${esc(k.id)}')">×</button>
@@ -3365,15 +3407,14 @@ async function createKey() {
   if ($('newKeyDomains').value.trim()) body.domains = $('newKeyDomains').value.trim();
   if ($('newKeyDays').value) body.expires_days = +$('newKeyDays').value;
   try {
-    const r = await fetch('/api/keys', {
+    const r = await sessionFetch('/api/keys', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
     const d = await r.json();
     if (!d.ok) throw Error(d.error || '创建失败');
-    toast('新 Key：' + d.key.value, 'ok');
-    copyTextSafe(d.key.value);
+    window.prompt('仅显示一次，请立即保存新 Key', d.key.value);
     $('newKeyName').value = '';
     $('newKeyDomains').value = '';
     $('newKeyDays').value = '';
@@ -3391,8 +3432,7 @@ async function resetKey(id) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reset: true })
     });
-    toast('新 Key：' + r.key.value, 'ok');
-    copyTextSafe(r.key.value);
+    window.prompt('仅显示一次，请立即保存新 Key', r.key.value);
     loadKeys();
   } catch {
     toast('重置失败', 'err');
@@ -3438,8 +3478,8 @@ let liveRecent = false, recentTimer = null, _recentCache = [];
 
 async function loadRecentMails() {
   try {
-    const r = await fetch('/api/audit/recent', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/audit/recent', { headers: {} });
+    if (r.status === 403) {
       $('recentList').innerHTML = '<div class="empty"><div>仅主密码可查看近期邮件</div></div>';
       return;
     }
@@ -3447,7 +3487,7 @@ async function loadRecentMails() {
     _recentCache = ms;
     $('recentCount').textContent = ms.length + ' 封';
     if (!ms.length) {
-      $('recentList').innerHTML = '<div class="empty"><div><div class="empty-icon">✉</div>暂无邮件 · 邮件保留 5 分钟</div></div>';
+      $('recentList').innerHTML = '<div class="empty"><div><div class="empty-icon">✉</div>暂无邮件 · 保留期由服务端设置</div></div>';
       return;
     }
     $('recentList').innerHTML = ms.map((m, i) => {
@@ -3504,7 +3544,7 @@ async function openRecent(i) {
   box.style.display = 'block';
   try {
     const detailURL = m.history_id ? ('/api/audit/recent/message?history_id=' + encodeURIComponent(m.history_id)) : ('/api/audit/recent/message?path=' + encodeURIComponent(m.path));
-    const r = await fetch(detailURL, { headers: { 'X-API-Key': getKey() } });
+    const r = await sessionFetch(detailURL, { headers: {} });
     if (!r.ok) {
       let msg = '邮件已被清理';
       try {
@@ -3559,8 +3599,8 @@ function stopRecentLive() {
 async function loadAudit() {
   const denied = $('auditPermDenied'), body = $('auditBody');
   try {
-    const r = await fetch('/api/audit/overview', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/audit/overview', { headers: {} });
+    if (r.status === 403) {
       denied.style.display = 'block';
       body.style.display = 'none';
       return;
@@ -3587,92 +3627,10 @@ function fmtUptime(s) {
   return d ? d + '天 ' + h + '时' : h + '时 ' + Math.floor(s % 3600 / 60) + '分';
 }
 
-async function proxyLoadStatus() {
-  const b = $('proxyStatus');
-  if (!b) return;
-  try {
-    const r = await fetch('/api/proxy-pool', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
-      b.textContent = '代理池仅主密码可管理';
-      return;
-    }
-    if (!r.ok) throw Error('加载失败');
-    const d = await r.json(), total = d.count || 0, on = (d.proxies || []).filter(p => p.enabled).length;
-    b.innerHTML = '代理池：<strong>' + total + '</strong> 个节点（启用 ' + on + '）';
-  } catch {
-    b.textContent = '代理池加载失败';
-  }
-}
-
-async function proxyImportText(text) {
-  text = (text || '').trim();
-  if (!text) return toast('没有可导入的内容', 'err');
-  try {
-    const r = await fetch('/api/proxy-pool/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
-      body: JSON.stringify({ text })
-    });
-    if (r.status === 401) {
-      toast('仅主密码可导入', 'err');
-      return;
-    }
-    const d = await r.json();
-    if (!d.ok) throw Error(d.error || '导入失败');
-    let msg = '已导入 ' + d.added + ' 条';
-    if (d.skipped) msg += '，跳过重复 ' + d.skipped;
-    if (d.invalid?.length) msg += '，无效 ' + d.invalid.length + ' 条';
-    toast(msg, d.added ? 'ok' : 'warn');
-    proxyLoadStatus();
-  } catch (e) {
-    toast(e.message, 'err');
-  }
-}
-
-function proxyImportFile() {
-  const inp = $('proxyFileInput');
-  if (inp) {
-    inp.value = '';
-    inp.click();
-  }
-}
-
-async function proxyImportFileSelected() {
-  const inp = $('proxyFileInput'), f = inp && inp.files && inp.files[0];
-  if (!f) return;
-  try {
-    proxyImportText(await f.text());
-  } catch {
-    toast('读取文件失败', 'err');
-  }
-}
-
-async function proxyImportPaste() {
-  const v = await promptUI({ title: '批量导入代理', message: '每行一个代理地址，格式 http://user:pass@host:port', value: '' });
-  if (v == null) return;
-  proxyImportText(v);
-}
-
-async function proxyClear() {
-  if (!await confirmUI({ title: '清空代理池', message: '将删除全部代理节点，NewAPI 随机代理将无节点可用。确定清空吗？', icon: '⌫', confirmText: '清空', danger: true })) return;
-  try {
-    const r = await fetch('/api/proxy-pool', { method: 'DELETE', headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
-      toast('仅主密码可清空', 'err');
-      return;
-    }
-    if (!r.ok) throw Error('清空失败');
-    toast('代理池已清空', 'ok');
-    proxyLoadStatus();
-  } catch (e) {
-    toast(e.message, 'err');
-  }
-}
-
 async function loadWebhooks() {
   try {
-    const r = await fetch('/api/wh', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/wh', { headers: {} });
+    if (r.status === 403) {
       $('whList').innerHTML = '<div style="color:var(--dim);font-size:12px;padding:8px 0">Webhook 仅主密码可配置</div>';
       return;
     }
@@ -3696,12 +3654,12 @@ async function whCreate() {
   const events = ($('whEvents')?.value || '').split(',').map(x => x.trim()).filter(Boolean);
   if (!url) return toast('请输入 URL', 'err');
   try {
-    const r = await fetch('/api/wh', {
+    const r = await sessionFetch('/api/wh', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, name, events })
     });
-    if (r.status === 401) {
+    if (r.status === 403) {
       toast('仅主密码可添加', 'err');
       return;
     }
@@ -3720,8 +3678,8 @@ async function whCreate() {
 async function whDelete(id) {
   if (!await confirmUI({ title: '删除 Webhook', message: '删除后将停止该回调接收邮件事件。', icon: '⌫', confirmText: '删除', danger: true })) return;
   try {
-    const r = await fetch('/api/wh/' + encodeURIComponent(id), { method: 'DELETE', headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/wh/' + encodeURIComponent(id), { method: 'DELETE', headers: {} });
+    if (r.status === 403) {
       toast('仅主密码可删除', 'err');
       return;
     }
@@ -3735,8 +3693,8 @@ async function whDelete(id) {
 
 async function whTest(id) {
   try {
-    const r = await fetch('/api/wh/' + encodeURIComponent(id) + '/test', { method: 'POST', headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/wh/' + encodeURIComponent(id) + '/test', { method: 'POST', headers: {} });
+    if (r.status === 403) {
       toast('仅主密码可测试', 'err');
       return;
     }
@@ -3752,11 +3710,13 @@ const API_DOCS = [
     cat: '收件 API',
     desc: '创建邮箱、查收邮件、读取验证码',
     items: [
+      ['POST','/v1/token/revoke','撤销令牌','持有者空体自撤，管理员传 jti','主密码或 tmp Token'],
+      ['DELETE','/v1/messages','清空','address 为完整邮箱。清空后保留监听和配额','Key 或 delete_message'],
       ['GET', '/v1/domains', '有效域名列表', '返回当前有效域名（停用自动移除）', '无需认证'],
-      ['POST', '/v1/accounts', '创建临时邮箱', 'domain+subdomain 可选，不传自动随机子域；返回 address+token', 'Key 或 Bearer'],
+      ['POST', '/v1/accounts', '创建临时邮箱', '默认根域。ttlSeconds 默认 3600，最多 86400。scopes 默认 read，可加 seen、watch、delete_message 和 delete_account。429 表示限流或 quota_exceeded', 'Key 或 Bearer'],
       ['POST', '/v1/accounts/wildcard', '泛子域创建', '同 /v1/accounts，自动随机子域', 'Key 或 Bearer'],
       ['GET', '/v1/accounts/me', '当前账户', '仅 tmp Token 可查（Bearer）', '仅 tmp Token'],
-      ['POST', '/v1/token', '临时 Token', '为指定地址签发一次性访问令牌', '仅 tmp Token'],
+      ['POST', '/v1/token', '临时 Token', '换发新 jti，旧令牌失效，权限和绝对到期时间不变', '仅 tmp Token'],
       ['GET', '/v1/inboxes/{id}', '邮箱详情', 'id 为创建返回的 id（兼容 hex 与 address）', 'Key 或 Bearer'],
       ['GET', '/v1/accounts/{id}', '邮箱详情(废弃别名)', '同 /v1/inboxes/{id}', 'Key 或 Bearer'],
       ['DELETE', '/v1/accounts/{id}', '停用邮箱', '删除收件箱，返回 204', '仅 tmp Token'],
@@ -3774,6 +3734,9 @@ const API_DOCS = [
     cat: '管理 API',
     desc: '域名、密钥、审计、Webhook 与回调管理',
     items: [
+      ['POST','/api/domains/{domain}/challenge','签发 TXT','24 小时内验证','仅主密码'],
+      ['POST','/api/domains/{domain}/verify','验证域名','核对 TXT 记录','仅主密码'],
+      ['GET','/api/audit/events','安全事件','按 action、result 或 actorId 筛选','仅主密码'],
       ['GET', '/api/domains', '动态域名列表', 'domains=启用+有效，invalid=停用/无效，sending=可发件', 'Key 或 Bearer'],
       ['GET', '/api/domains/status', '域名状态', '全量状态含 enabled/sending，仅主密码', '仅主密码'],
       ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool}；开发件自动启用域名', '仅主密码'],
@@ -3792,25 +3755,11 @@ const API_DOCS = [
   },
   {
     cat: '发件 API',
-    desc: '自有域名直发与 SMTP465 服务',
+    desc: '默认关闭，需管理员启用 MAILGO_SEND_ENABLED 和域名发件权限',
     items: [
       ['POST', '/send', 'HTTP 发信', 'body: {to, subject, text, from_domain, from_prefix}；仅限已接入且开通发件权限域名', '仅主密码'],
       ['GET', '/send/log', '发件记录', '最近发件记录摘要', '仅主密码'],
-      ['TCP :465', 'SMTP 发件', '0.0.0.0:465 SMTPS (SSL)，密码填 Key 或主密码', 'Key 或主密码']
-    ]
-  },
-  {
-    cat: '代理池 API',
-    desc: 'NewAPI 随机代理源：网关 8081 端口每连接随机转发；管理端点仅主密码',
-    items: [
-      ['GET', '/api/proxy/random', '随机代理地址', '从启用的代理池随机返回一个 http 代理地址（纯文本）；?format=json 返回 JSON', '任意有效 Key（X-API-Key / Bearer / ?key=）'],
-      ['TCP :8081', '随机代理网关', 'NewAPI 代理地址填 http://Key:任意@mail.example.com:8081，网关每连接随机选一个池内节点转发', '任意有效 Key（Basic 用户名）'],
-      ['GET', '/api/proxy-pool', '代理池信息', '返回节点列表与数量', '仅主密码'],
-      ['POST', '/api/proxy-pool/import', '批量导入', 'body {text} 每行一个或 {urls:[...]}；去重、跳过非法', '仅主密码'],
-      ['DELETE', '/api/proxy-pool', '清空代理池', '删除全部节点', '仅主密码'],
-      ['POST', '/api/proxy-pool', '添加代理', 'body {url,enabled?}，未传 enabled 默认启用', '仅主密码'],
-      ['PUT', '/api/proxy-pool/{id}', '编辑代理', 'body 支持 {url} 与 {enabled}', '仅主密码'],
-      ['DELETE', '/api/proxy-pool/{id}', '删除代理', '移除单个节点', '仅主密码']
+
     ]
   },
   {
@@ -3839,21 +3788,6 @@ const API_DOCS = [
 
 let HISTORY_TAB = 'overview', historyBusy = false;
 
-async function syncHistoryMailbox(address, source) {
-  try {
-    const r = await fetch('/api/history/mailboxes', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
-      body: JSON.stringify({ address, source })
-    });
-    if (!r.ok) throw Error('历史台账同步失败');
-    return true;
-  } catch {
-    toast('邮箱已切换，但历史台账同步失败', 'warn');
-    return false;
-  }
-}
-
 function setHistoryTab(t) {
   HISTORY_TAB = t;
   document.querySelectorAll('[data-ht]').forEach(x => x.classList.toggle('active', x.dataset.ht === t));
@@ -3867,9 +3801,9 @@ function historyBadge(m) {
 }
 
 function patchHistoryItem(id, body) {
-  return fetch('/api/history/sends/' + encodeURIComponent(id), {
+  return sessionFetch('/api/history/sends/' + encodeURIComponent(id), {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   }).then(async r => {
     const d = await r.json().catch(() => ({}));
@@ -3975,8 +3909,8 @@ async function loadHistory() {
   historyBusy = true;
   try {
     const path = HISTORY_TAB === 'overview' ? '/api/history/overview' : historyDataUrl(HISTORY_TAB);
-    const r = await fetch(path, { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch(path, { headers: {} });
+    if (r.status === 403) {
       $('historyList').innerHTML = '<div class="empty">仅主密码可查看历史中心</div>';
       return;
     }
@@ -4003,7 +3937,7 @@ async function loadHistory() {
 
 async function historyRescan() {
   try {
-    const r = await fetch('/api/history/rescan', { method: 'POST', headers: { 'X-API-Key': getKey() } });
+    const r = await sessionFetch('/api/history/rescan', { method: 'POST', headers: {} });
     if (!r.ok) throw Error('扫描失败');
     toast('历史已增量扫描', 'ok');
     loadHistory();
@@ -4014,7 +3948,7 @@ async function historyRescan() {
 
 async function historyCleanTest() {
   try {
-    const p = await fetch('/api/history/cleanup/preview', { method: 'POST', headers: { 'X-API-Key': getKey() } });
+    const p = await sessionFetch('/api/history/cleanup/preview', { method: 'POST', headers: {} });
     if (p.status === 401) {
       toast('仅主密码可清理测试记录', 'err');
       return;
@@ -4027,9 +3961,9 @@ async function historyCleanTest() {
       confirmText: '清理测试',
       danger: true
     })) return;
-    const r = await fetch('/api/history/cleanup', {
+    const r = await sessionFetch('/api/history/cleanup', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scope: 'test' })
     });
     if (!r.ok) throw Error('清理失败');
@@ -4042,7 +3976,7 @@ async function historyCleanTest() {
 
 function useHistoryMailbox(a) {
   setMailboxAddress(a);
-  setMailbox(a.split('@')[0]);
+
   showView('inbox');
   toast('已切换当前收件箱', 'ok');
 }
@@ -4052,7 +3986,7 @@ async function openHistoryDetail(id) {
   box.style.display = 'block';
   box.innerHTML = '<div class="skeleton"></div>';
   try {
-    const r = await fetch('/api/history/messages/' + encodeURIComponent(id), { headers: { 'X-API-Key': getKey() } });
+    const r = await sessionFetch('/api/history/messages/' + encodeURIComponent(id), { headers: {} });
     const d = await r.json(), x = d.data || {};
     const body = x.text || x.detailError || '（仅保留元数据）';
     box.innerHTML = `
@@ -4079,8 +4013,8 @@ async function loadHistorySettings() {
   const box = $('historySettingsForm');
   if (!box) return;
   try {
-    const r = await fetch('/api/history/settings', { headers: { 'X-API-Key': getKey() } });
-    if (r.status === 401) {
+    const r = await sessionFetch('/api/history/settings', { headers: {} });
+    if (r.status === 403) {
       box.innerHTML = '<div class="empty">仅主密码可修改历史设置</div>';
       return;
     }
@@ -4128,7 +4062,7 @@ async function loadSavedHistoryViews() {
   const s = $('historySavedViews');
   if (!s) return;
   try {
-    const r = await fetch('/api/history/views', { headers: { 'X-API-Key': getKey() } });
+    const r = await sessionFetch('/api/history/views', { headers: {} });
     if (!r.ok) return;
     const d = await r.json();
     SAVED_HISTORY_VIEWS = {};
@@ -4148,9 +4082,9 @@ function saveCurrentHistoryView() {
     sinceDays: $('historyWindow')?.value || '',
     includeArchived: $('historyIncludeArchived')?.checked ? '1' : ''
   };
-  fetch('/api/history/views', {
+  sessionFetch('/api/history/views', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, tab: HISTORY_TAB, query })
   }).then(async r => {
     const d = await r.json();
@@ -4194,12 +4128,12 @@ async function saveHistorySettings() {
     max_events: +($('hsMaxEvents')?.value || 20000)
   };
   try {
-    const r = await fetch('/api/history/settings', {
+    const r = await sessionFetch('/api/history/settings', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': getKey() },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
-    if (r.status === 401) {
+    if (r.status === 403) {
       toast('仅主密码可修改历史设置', 'err');
       return;
     }
@@ -4306,7 +4240,7 @@ function renderStats() {
   $('stUnread').textContent = MAILS.filter(x => !x.seen).length;
   const keyBox = $('stKeys');
   if (!keyBox) return;
-  fetch('/api/keys', { headers: { 'X-API-Key': getKey() } })
+  sessionFetch('/api/keys', { headers: {} })
     .then(r => r.ok ? r.json() : null)
     .then(d => { keyBox.textContent = d?.count ?? '-'; })
     .catch(() => { keyBox.textContent = '-'; });
@@ -4318,37 +4252,27 @@ function init() {
   toggleAutoRefresh();
   const v = localStorage.getItem(V) || 'inbox';
   showView(v);
-  if (getMailbox()) refresh();
+}
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && getMailbox()) refresh(true);
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Enter' && $('loginOverlay').style.display !== 'none') doLogin();
   });
-}
 
 async function boot() {
-  const key = getKey();
-  if (!key) {
-    $('loginOverlay').style.display = 'grid';
-    return;
-  }
   try {
-    const r = await fetch('/auth', { headers: { 'X-API-Key': key } });
-    if (!r.ok) {
-      localStorage.removeItem(K);
-      $('loginOverlay').style.display = 'grid';
-      return;
-    }
+    const r = await fetch('/auth', {credentials:'same-origin', cache:'no-store'});
+    if (!r.ok) throw Error();
+    await startSession(r);
     $('loginOverlay').style.display = 'none';
     $('mainApp').style.display = 'flex';
     init();
-  } catch {
-    localStorage.removeItem(K);
-    $('loginOverlay').style.display = 'grid';
-  }
+  } catch { $('loginOverlay').style.display = 'grid'; }
 }
 
+window.addEventListener('pagehide', clearSession);
+window.addEventListener('pageshow', e => { if (e.persisted) boot(); });
 boot();
 
 window.onerror = (m) => {

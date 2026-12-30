@@ -19,7 +19,6 @@ Mailbucket 是围绕 [Inbucket](https://github.com/inbucket/inbucket) 构建的�
 - API 文档；
 - 设置；
 - Webhook 管理；
-- 代理池管理；
 - 运行状态和关于页面。
 
 界面支持：
@@ -275,7 +274,7 @@ GET /send/log
 支持：
 
 - SMTP implicit TLS；
-- 默认端口 465；
+- 默认关闭，仅显式启用时监听回环 465；
 - PLAIN 认证；
 - LOGIN 认证；
 - 主密码认证；
@@ -351,7 +350,7 @@ SPF、DKIM 和 DMARC 的 DNS 记录需要由部署者配置。
 - 子 Key 权限限制；
 - SMTP 使用 Key；
 - API 使用 Key；
-- Webhook 使用 Key。
+- Webhook 管理仅限主凭证。
 
 相关接口：
 
@@ -372,7 +371,7 @@ DELETE /api/keys/{id}
 - 测试 Webhook；
 - 监听指定邮箱；
 - 邮件到达通知；
-- 已读状态跟踪。
+- 持久化队列与投递确认。
 
 ### 新版 Webhook
 
@@ -484,40 +483,7 @@ GET    /api/history/export
 发件方 → 收件方
 ```
 
-## 15. 代理池和代理网关
-
-支持：
-
-- 代理池列表；
-- 添加代理；
-- 修改代理；
-- 删除代理；
-- 清空代理池；
-- 批量导入代理；
-- 启用 / 停用代理；
-- 随机选择代理；
-- HTTP 正向代理；
-- CONNECT 隧道；
-- 上游节点随机分配；
-- 坏节点跳过；
-- 多节点重试；
-- Basic 认证；
-- 空闲连接管理；
-- 流式连接测试。
-
-相关接口：
-
-```http
-GET    /api/proxy/random
-GET    /api/proxy-pool
-POST   /api/proxy-pool
-POST   /api/proxy-pool/import
-PUT    /api/proxy-pool/{id}
-DELETE /api/proxy-pool/{id}
-DELETE /api/proxy-pool
-```
-
-## 16. API 文档和公开接口
+## 15. API 文档和公开接口
 
 支持：
 
@@ -547,7 +513,7 @@ GET /v1/plans
 GET /v1/pricing
 ```
 
-## 17. 认证和权限
+## 16. 认证和权限
 
 支持：
 
@@ -563,7 +529,7 @@ GET /v1/pricing
 - 未授权接口返回 401；
 - 越权地址返回 403。
 
-## 18. 资源限制和性能控制
+## 17. 资源限制和性能控制
 
 当前包含：
 
@@ -585,7 +551,7 @@ GET /v1/pricing
 - 原子写文件；
 - 状态锁和并发控制。
 
-## 19. 部署和构建
+## 18. 部署和构建
 
 当前提供：
 
@@ -603,7 +569,7 @@ GET /v1/pricing
 - OpenAPI 文档；
 - MIT License。
 
-## 20. 测试覆盖
+## 19. 测试覆盖
 
 当前测试覆盖：
 
@@ -620,7 +586,5 @@ GET /v1/pricing
 - Webhook；
 - 历史中心；
 - 审计接口；
-- 代理池；
-- 代理网关；
 - 流式连接；
 - API 认证和错误响应。

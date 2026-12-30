@@ -3,9 +3,9 @@ package app
 import (
 	"encoding/hex"
 	"encoding/json"
-	"errors"
+
 	"fmt"
-	"io"
+
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -33,6 +33,10 @@ var codeValuePatterns = []*regexp.Regexp{
 
 func (a *App) authorizeAddress(w http.ResponseWriter, r *http.Request, address string) (authContext, bool) {
 	ctx := a.authenticate(r)
+	if canonical(address) == "" {
+		deny(w, 400)
+		return ctx, false
+	}
 	if ctx.mode == authNone {
 		v1Error(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return ctx, false
@@ -41,31 +45,21 @@ func (a *App) authorizeAddress(w http.ResponseWriter, r *http.Request, address s
 		v1Error(w, http.StatusForbidden, "forbidden", "forbidden")
 		return ctx, false
 	}
-	if ctx.mode == authKey && !a.domainAllowed(ctx.key, address) {
+	if ctx.mode == authKey && !a.allowed(ctx.item, address) {
 		v1Error(w, http.StatusForbidden, "forbidden", "forbidden")
 		return ctx, false
 	}
 	return ctx, true
 }
 
-func (a *App) loadMailbox(address string) []ibMessage {
-	var raw []map[string]any
-	status, err := a.inbucketJSON(http.MethodGet, "/api/v1/mailbox/"+url.PathEscape(localPart(address)), &raw)
-	if err != nil || status < 200 || status >= 300 {
-		return []ibMessage{}
-	}
-	out := make([]ibMessage, 0, len(raw))
-	for _, item := range raw {
-		out = append(out, ibMessage(item))
-	}
-	return out
-}
-
 func (a *App) v1ListMessages(w http.ResponseWriter, r *http.Request, address string) {
 	if _, ok := a.authorizeAddress(w, r, address); !ok {
 		return
 	}
-	messages := a.loadMailbox(address)
+	messages, ok := a.fetchMailbox(w, address)
+	if !ok {
+		return
+	}
 	sort.SliceStable(messages, func(i, j int) bool { return millis(messages[i]) > millis(messages[j]) })
 	items := make([]map[string]any, 0, len(messages))
 	for _, message := range messages {
@@ -142,7 +136,7 @@ func (a *App) messageItem(address string, message ibMessage) map[string]any {
 	id := textIDCompat(message["id"])
 	seen := boolAny(message["seen"]) || a.isSeen(address, id)
 	return map[string]any{
-		"id": id, "inbox_id": text(message["mailbox"]), "inboxId": text(message["mailbox"]),
+		"id": id, "inbox_id": address, "inboxId": address,
 		"from": parseAddress(text(message["from"])), "to": parseAddressList(message["to"]),
 		"subject": text(message["subject"]), "seen": seen, "size": int(number(message["size"])),
 		"hasAttachments": sliceLen(message["attachments"]) > 0, "createdAt": messageRFC3339(message),
@@ -183,12 +177,31 @@ func (a *App) v1MessageNext(w http.ResponseWriter, r *http.Request) {
 	wait := clampInt(queryInt(r.URL.Query(), "wait", 0), 0, 30)
 	deadline := time.Now().Add(time.Duration(wait) * time.Second)
 	for {
-		messages := a.loadMailbox(address)
+		messages, ok := a.fetchMailbox(w, address)
+		if !ok {
+			return
+		}
 		sort.SliceStable(messages, func(i, j int) bool { return millis(messages[i]) < millis(messages[j]) })
+		if !a.recheck(w, r) {
+			return
+		}
 		for _, message := range messages {
 			id := textIDCompat(message["id"])
 			if !a.isSeen(address, id) {
-				a.setSeen(address, id, true)
+				if message["body"] == nil {
+					detail, err := a.loadDetail(address, id)
+					if err != nil {
+						upstreamError(w, err)
+						return
+					}
+					if !a.recheck(w, r) {
+						return
+					}
+					message = detail
+				}
+				if !a.claimUnread(address, id) {
+					continue
+				}
 				writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
 					"message": a.messageDetail(address, message), "inboxAddress": address,
 				}})
@@ -199,7 +212,11 @@ func (a *App) v1MessageNext(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
 }
 
@@ -213,10 +230,9 @@ func (a *App) v1MessageDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mid := r.PathValue("mid")
-	var message map[string]any
-	status, err := a.inbucketJSON(http.MethodGet, "/api/v1/mailbox/"+url.PathEscape(localPart(address))+"/"+url.PathEscape(mid), &message)
-	if err != nil || status == http.StatusNotFound || message == nil {
-		v1Error(w, http.StatusNotFound, "message not found", "not_found")
+	message, err := a.loadDetail(address, mid)
+	if err != nil {
+		upstreamError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": a.messageDetail(address, ibMessage(message))})
@@ -249,7 +265,12 @@ func (a *App) v1MessageDelete(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authorizeAddress(w, r, address); !ok {
 		return
 	}
-	_, _ = a.inbucketJSON(http.MethodDelete, "/api/v1/mailbox/"+url.PathEscape(localPart(address))+"/"+url.PathEscape(r.PathValue("mid")), nil)
+	mid := r.PathValue("mid")
+	if err := a.deleteUpstream(address, mid); err != nil {
+		upstreamError(w, err)
+		return
+	}
+	a.clearSeen(address, mid)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -259,7 +280,7 @@ func (a *App) v1MarkRead(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusBadRequest, "invalid JSON body", "bad_request")
 		return
 	}
-	address := text(body["address"])
+	address := canonical(text(body["address"]))
 	if address == "" {
 		address = r.URL.Query().Get("address")
 	}
@@ -270,17 +291,19 @@ func (a *App) v1MarkRead(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authorizeAddress(w, r, address); !ok {
 		return
 	}
-	messages := a.loadMailbox(address)
+	messages, ok := a.fetchMailbox(w, address)
+	if !ok {
+		return
+	}
 	updated := 0
 	for _, message := range messages {
 		id := textIDCompat(message["id"])
-		if !a.isSeen(address, id) {
-			a.setSeen(address, id, true)
+		if a.claimUnread(address, id) {
 			updated++
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
-		"mailbox": localPart(address), "updated": updated, "alreadySeen": len(messages) - updated, "total": len(messages),
+		"mailbox": address, "updated": updated, "alreadySeen": len(messages) - updated, "total": len(messages),
 	}})
 }
 
@@ -293,18 +316,12 @@ func (a *App) v1MessageSource(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authorizeAddress(w, r, address); !ok {
 		return
 	}
-	path := "/api/v1/mailbox/" + url.PathEscape(localPart(address)) + "/" + url.PathEscape(r.PathValue("mid")) + "/source"
-	req, _ := http.NewRequest(http.MethodGet, strings.TrimRight(a.cfg.InbucketURL, "/")+path, nil)
-	resp, err := a.client.Do(req)
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		v1Error(w, http.StatusNotFound, "not found", "not_found")
+	path := "/api/v1/mailbox/" + url.PathEscape(address) + "/" + url.PathEscape(r.PathValue("mid")) + "/source"
+	raw, err := a.upstream("GET", path, 32<<20)
+	if err != nil {
+		upstreamError(w, err)
 		return
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"id": r.PathValue("mid"), "data": string(raw)}})
 }
 
@@ -317,14 +334,18 @@ func (a *App) v1InboxDetail(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authorizeAddress(w, r, address); !ok {
 		return
 	}
+	messages, ok := a.fetchMailbox(w, address)
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
 		"id": r.PathValue("iid"), "address": address, "inboxType": "temp", "source": "api",
-		"expiresAt": nil, "isActive": true, "messageCount": len(a.loadMailbox(address)), "createdAt": "",
+		"expiresAt": nil, "isActive": true, "messageCount": len(messages), "createdAt": "",
 	}})
 }
 
 func (a *App) v1InboxMessages(w http.ResponseWriter, r *http.Request) {
-	a.v1ListMessages(w, r, r.PathValue("iid"))
+	a.v1ListMessages(w, r, addressFromID(r.PathValue("iid")))
 }
 
 func (a *App) v1AccountDetail(w http.ResponseWriter, r *http.Request) {
@@ -346,32 +367,21 @@ func (a *App) v1AccountDelete(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authorizeAddress(w, r, address); !ok {
 		return
 	}
-	_, _ = a.inbucketJSON(http.MethodDelete, "/api/v1/mailbox/"+url.PathEscape(localPart(address)), nil)
-	_ = a.markMailboxDeleted(address)
-	w.WriteHeader(http.StatusNoContent)
+	a.deleteAccount(w, address)
 }
 
-func (a *App) v1TokenRefresh(w http.ResponseWriter, r *http.Request) {
-	ctx := a.authenticate(r)
-	if ctx.mode != authTemp {
-		v1Error(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
-		return
+func (a *App) claimUnread(address, id string) bool {
+	a.seenMu.Lock()
+	defer a.seenMu.Unlock()
+	if _, ok := a.seen[address][id]; ok {
+		return false
 	}
-	var body map[string]any
-	if err := decodeJSONBody(r.Body, &body); err != nil {
-		v1Error(w, http.StatusBadRequest, "invalid JSON body", "bad_request")
-		return
+	if a.seen[address] == nil {
+		a.seen[address] = map[string]struct{}{}
 	}
-	requested := text(body["address"])
-	if requested != "" && requested != ctx.address {
-		v1Error(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
-		"id": ctx.address, "address": ctx.address, "token": a.tempToken(ctx.address),
-	}})
+	a.seen[address][id] = struct{}{}
+	return true
 }
-
 func (a *App) isSeen(address, id string) bool {
 	a.seenMu.RLock()
 	defer a.seenMu.RUnlock()
@@ -567,5 +577,3 @@ func sliceLen(value any) int {
 		return 0
 	}
 }
-
-var _ = errors.Is

@@ -6,14 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"io"
-	"net"
+
 	"net/http"
-	"net/url"
-	"sort"
 	"strings"
+
 	"time"
 )
 
@@ -88,11 +87,6 @@ func yydsWebhookPayload(webhook Webhook, includeSecret bool) map[string]any {
 	return out
 }
 
-func validateWebhookURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	return err == nil && parsed.Hostname() != "" && (parsed.Scheme == "http" || parsed.Scheme == "https")
-}
-
 func (a *App) yydsWebhookList(w http.ResponseWriter, r *http.Request) {
 	if a.authenticate(r).mode == authNone {
 		v1Error(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
@@ -116,8 +110,7 @@ func (a *App) yydsWebhookCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawURL := text(body["url"])
-	if !validateWebhookURL(rawURL) {
-		v1Error(w, http.StatusBadRequest, "url 必须以 http 开头", "bad_request")
+	if !a.validateURL(w, rawURL) {
 		return
 	}
 	webhook := Webhook{
@@ -154,9 +147,11 @@ func (a *App) yydsWebhookPatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if rawURL := text(body["url"]); rawURL != "" {
-			if !validateWebhookURL(rawURL) {
-				v1Error(w, http.StatusBadRequest, "url 必须以 http 开头", "bad_request")
+			if !a.validateURL(w, rawURL) {
 				return
+			}
+			if webhooks[i].URL != rawURL {
+				webhooks[i].Enabled = false
 			}
 			webhooks[i].URL = rawURL
 		}
@@ -253,7 +248,7 @@ func (a *App) yydsWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 			rows = append(rows, delivery)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"deliveries": rows, "total": len(rows)}})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"pending": a.pendingCount(id), "deliveries": rows, "total": len(rows)}})
 }
 
 func (a *App) findWebhook(id string) (Webhook, bool) {
@@ -280,7 +275,7 @@ func (a *App) legacyWebhookList(w http.ResponseWriter, r *http.Request) {
 	a.mu.RLock()
 	watched := len(a.watched)
 	a.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhooks": rows, "count": len(rows), "watched": watched})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "webhooks": rows, "count": len(rows), "reconfirm": watched == 0 && len(a.loadDeliveries()) > 0, "watched": watched})
 }
 
 func (a *App) legacyWebhookCreate(w http.ResponseWriter, r *http.Request) {
@@ -293,8 +288,7 @@ func (a *App) legacyWebhookCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawURL := text(body["url"])
-	if !validateWebhookURL(rawURL) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "url 必须以 http 开头"})
+	if !a.validateURL(w, rawURL) {
 		return
 	}
 	name := truncateRunes(text(body["name"]), 32)
@@ -369,7 +363,7 @@ func (a *App) webhookWatch(w http.ResponseWriter, r *http.Request) {
 	if address == "" {
 		address = text(body["mailbox"])
 	}
-	address = normalizeWatchAddress(address)
+	address = canonical(address)
 	if address == "" || !strings.Contains(address, "@") {
 		v1Error(w, http.StatusBadRequest, "完整邮箱 address required", "missing_address")
 		return
@@ -378,12 +372,7 @@ func (a *App) webhookWatch(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusForbidden, "forbidden", "forbidden")
 		return
 	}
-	if ctx.mode == authKey && !ctx.master && !a.domainAllowed(ctx.key, address) {
-		v1Error(w, http.StatusForbidden, "forbidden", "forbidden")
-		return
-	}
-	if !a.watch(address) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "watch 数量已达上限"})
+	if _, ok := a.register(w, r, address, nil); !ok {
 		return
 	}
 	a.mu.RLock()
@@ -392,31 +381,18 @@ func (a *App) webhookWatch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "watched": count})
 }
 
-func isPublicWebhookURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-		return false
-	}
-	ips, err := net.LookupIP(parsed.Hostname())
-	if err != nil || len(ips) == 0 {
-		return false
-	}
-	for _, ip := range ips {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return false
-		}
-	}
-	return true
-}
-
 func (a *App) postWebhook(webhook Webhook, event, messageID string, payload map[string]any) WebhookDelivery {
-	if !a.cfg.AllowPrivateWebhooks && !isPublicWebhookURL(webhook.URL) {
-		return WebhookDelivery{ID: randomHex(8), WebhookID: webhook.ID, Event: event, MessageID: messageID, Attempted: time.Now().UTC().Format(time.RFC3339Nano), Error: "webhook URL blocked by SSRF policy"}
+	deliveryID := text(payload["deliveryId"])
+	if deliveryID == "" {
+		deliveryID = randomHex(16)
+		payload["deliveryId"] = deliveryID
 	}
-	start := time.Now()
 	raw, _ := json.Marshal(payload)
-	timestamp := fmt.Sprint(time.Now().Unix())
-	deliveryID := randomHex(8)
+	return a.postBody(webhook, event, messageID, deliveryID, raw)
+}
+func (a *App) postBody(webhook Webhook, event, messageID, deliveryID string, raw []byte) WebhookDelivery {
+	start := time.Now()
+	timestamp := fmt.Sprint(a.now().Unix())
 	req, err := http.NewRequest(http.MethodPost, webhook.URL, bytes.NewReader(raw))
 	if err == nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -434,17 +410,19 @@ func (a *App) postWebhook(webhook Webhook, event, messageID string, payload map[
 		Attempted: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if err != nil {
-		delivery.Error = truncateRunes(err.Error(), 300)
+		delivery.Error = "request failed"
 		delivery.LatencyMS = time.Since(start).Milliseconds()
 		return delivery
 	}
-	client := *a.client
-	client.Timeout = 8 * time.Second
-	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	client, status := a.webhookClient(webhook.URL, false)
+	if status != 200 || a.fault("webhook.timeout") != nil || a.fault("webhook.tls") != nil {
+		delivery.Error = "blocked or unavailable destination"
+		return delivery
+	}
 	resp, err := client.Do(req)
 	delivery.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		delivery.Error = truncateRunes(err.Error(), 300)
+		delivery.Error = "request failed"
 		return delivery
 	}
 	defer resp.Body.Close()
@@ -471,7 +449,9 @@ func (a *App) appendDelivery(delivery WebhookDelivery) error {
 	a.webhookMu.Lock()
 	defer a.webhookMu.Unlock()
 	var doc deliveryDocument
-	_ = readJSON(a.cfg.WebhookDeliveriesFile, &doc)
+	if e := readJSON(a.cfg.WebhookDeliveriesFile, &doc); e != nil {
+		return e
+	}
 	doc.Deliveries = append([]WebhookDelivery{delivery}, doc.Deliveries...)
 	if len(doc.Deliveries) > 200 {
 		doc.Deliveries = doc.Deliveries[:200]
@@ -497,74 +477,6 @@ func (a *App) consecutiveFailures(webhookID string) int {
 // worker. Production calls it every three seconds when hooks and watches exist.
 func (a *App) RunWebhookCycleForTest() error { return a.runWebhookCycle() }
 
-func (a *App) runWebhookCycle() error {
-	webhooks := a.loadWebhooks()
-	active := make([]Webhook, 0, len(webhooks))
-	for _, webhook := range webhooks {
-		if webhook.Enabled && eventEnabled(webhook.Events, "message.received") {
-			active = append(active, webhook)
-		}
-	}
-	if len(active) == 0 {
-		return nil
-	}
-	a.mu.RLock()
-	mailboxes := make([]string, 0, len(a.watched))
-	for mailbox := range a.watched {
-		mailboxes = append(mailboxes, mailbox)
-	}
-	a.mu.RUnlock()
-	sort.Strings(mailboxes)
-	for _, mailbox := range mailboxes {
-		messages := a.loadMailbox(localPart(mailbox))
-		for _, message := range messages {
-			messageID := textIDCompat(message["id"])
-			if a.webhookSeen(mailbox, messageID) {
-				continue
-			}
-			detail := a.messageDetail(mailbox, message)
-			toRows, _ := detail["to"].([]map[string]any)
-			to := make([]map[string]any, len(toRows))
-			copy(to, toRows)
-			messageAddress := ""
-			if len(to) > 0 {
-				messageAddress = normalizeWatchAddress(text(to[0]["address"]))
-			}
-			// Inbucket groups messages by local-part.  When two domains use the
-			// same local-part, only deliver a message to the exact watched address;
-			// otherwise a watch for foo@domain-A could receive domain-B mail.
-			if strings.Contains(mailbox, "@") {
-				if messageAddress == "" || !strings.EqualFold(messageAddress, mailbox) {
-					continue
-				}
-			} else if messageAddress == "" {
-				continue
-			}
-			address := mailbox
-			if !strings.Contains(address, "@") {
-				address = messageAddress
-			}
-			payload := map[string]any{
-				"event": "message.received", "deliveryId": randomHex(8),
-				"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "source": "local",
-				"messageId": messageID, "mailbox": address, "from": detail["from"], "to": detail["to"],
-				"subject": detail["subject"], "date": message["date"], "size": detail["size"],
-				"hasAttachments": detail["hasAttachments"], "text": truncateRunes(text(detail["text"]), 4000),
-				"verificationCode": detail["verificationCode"],
-			}
-			for _, webhook := range active {
-				delivery := a.postWebhook(webhook, "message.received", messageID, payload)
-				if err := a.appendDelivery(delivery); err != nil {
-					return err
-				}
-			}
-			a.markWebhookSeen(mailbox, messageID)
-			a.bumpStat("mails_observed", 1)
-		}
-	}
-	return nil
-}
-
 func eventEnabled(events []string, event string) bool {
 	for _, configured := range defaultEvents(events) {
 		if configured == event || configured == "*" {
@@ -573,22 +485,3 @@ func eventEnabled(events []string, event string) bool {
 	}
 	return false
 }
-
-func (a *App) webhookSeen(mailbox, messageID string) bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	_, ok := a.watched[mailbox][messageID]
-	return ok
-}
-
-func (a *App) markWebhookSeen(mailbox, messageID string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.watched[mailbox] == nil {
-		a.watched[mailbox] = map[string]struct{}{}
-	}
-	a.watched[mailbox][messageID] = struct{}{}
-}
-
-var _ = errors.Is
-var _ = strings.Builder{}

@@ -1,20 +1,21 @@
 # 本地 Docker Compose 示例
 services:
   inbucket:
-    image: inbucket/inbucket:latest
+    image: inbucket/inbucket@sha256:4a4c4cf553967e1863e4f48c828774786ac9ee73c53b3a3ecef10f66e5a2cdfb
     container_name: mailbucket-inbucket
     restart: unless-stopped
     ports:
       - "127.0.0.1:9000:9000"
       - "25:2500"
     environment:
+      INBUCKET_MAILBOXNAMING: full
       INBUCKET_WEB_ADDR: 0.0.0.0:9000
       INBUCKET_SMTP_ADDR: 0.0.0.0:2500
       INBUCKET_STORAGE_TYPE: file
       INBUCKET_STORAGE_PARAMS: path:/storage
       INBUCKET_STORAGE_RETENTIONPERIOD: 24h
     volumes:
-      - ./data/inbucket:/storage
+      - ./data/inbucket-full:/storage
 
   mailbucket:
     build:
@@ -25,12 +26,17 @@ services:
     restart: unless-stopped
     depends_on:
       - inbucket
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:8090:8090"
-      # 仅在需要公网 SMTP 发件时打开
-      # - "465:465"
+    environment:
+      MAILGO_MAIL_HOST: ${MAILGO_MAIL_HOST:-mail.example.com}
+      MAILGO_RATE_LOGIN: ${MAILGO_RATE_LOGIN:-5}
+      MAILGO_RATE_CREATE: ${MAILGO_RATE_CREATE:-20}
+      MAILGO_RATE_READ: ${MAILGO_RATE_READ:-120}
+      MAILGO_RATE_SEND: ${MAILGO_RATE_SEND:-5}
+      MAILGO_SEND_ENABLED: "${MAILGO_SEND_ENABLED:-false}"
+      MAILGO_TRUSTED_PROXIES: "${MAILGO_TRUSTED_PROXIES:-}"
+      MAILGO_ADDRESS_QUOTA: ${MAILGO_ADDRESS_QUOTA:-2000}
     command:
       - -mode
       - http
@@ -59,7 +65,7 @@ services:
       - -ui-file
       - /app/prod/new_index.html
       - -mail-data
-      - /app/data/inbucket/mail
+      - /app/data/inbucket-full/mail
       - -inbucket-url
       - http://inbucket:9000
     volumes:

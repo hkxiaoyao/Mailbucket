@@ -2,24 +2,20 @@
 package app
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
+
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"os"
+
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+
 	"time"
 )
 
@@ -45,12 +41,13 @@ type Config struct {
 	DKIMKeyFile           string
 	DKIMSelector          string
 	UIFile                string
-	ProxyFile             string
+	ProxyFile             string // Deprecated: ignored, retained for Config source compatibility.
 	MailDataBase          string
 	InbucketURL           string
 	MailHost              string
 	DisableJobs           bool
 	AllowPrivateWebhooks  bool
+	RequireMigratedKeys   bool
 }
 
 func (c Config) withDefaults() Config {
@@ -108,14 +105,11 @@ func (c Config) withDefaults() Config {
 	if c.UIFile == "" {
 		c.UIFile = "./prod/new_index.html"
 	}
-	if c.ProxyFile == "" {
-		c.ProxyFile = "./data/proxy_pool.json"
-	}
 	if c.OpenAPIFile == "" {
 		c.OpenAPIFile = "./baseline/openapi.yaml"
 	}
 	if c.MailDataBase == "" {
-		c.MailDataBase = "./data/inbucket/mail"
+		c.MailDataBase = "./data/inbucket-full/mail"
 	}
 	if c.InbucketURL == "" {
 		c.InbucketURL = "http://127.0.0.1:9000"
@@ -129,7 +123,11 @@ func (c Config) withDefaults() Config {
 type Key struct {
 	ID        string                     `json:"id"`
 	Name      string                     `json:"name"`
-	Value     string                     `json:"value"`
+	Hash      string                     `json:"hash"`
+	Algorithm string                     `json:"algorithm"`
+	Version   int                        `json:"version"`
+	Quota     int                        `json:"addressQuota"`
+	Disabled  bool                       `json:"disabled"`
 	Created   string                     `json:"created"`
 	Domains   []string                   `json:"domains"`
 	ExpiresAt *float64                   `json:"expires_at"`
@@ -145,11 +143,14 @@ func (k *Key) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*k = Key(known)
+	if err := normalizeKey(k, data); err != nil {
+		return err
+	}
 	var all map[string]json.RawMessage
 	if err := json.Unmarshal(data, &all); err != nil {
 		return err
 	}
-	for _, name := range []string{"id", "name", "value", "created", "domains", "expires_at"} {
+	for _, name := range []string{"id", "name", "value", "algorithm", "hash", "version", "addressQuota", "disabled", "created", "domains", "expires_at"} {
 		delete(all, name)
 	}
 	k.Extra = all
@@ -175,8 +176,10 @@ func (k Key) MarshalJSON() ([]byte, error) {
 	if err := put("name", k.Name); err != nil {
 		return nil, err
 	}
-	if err := put("value", k.Value); err != nil {
-		return nil, err
+	for n, v := range map[string]any{"hash": k.Hash, "algorithm": k.Algorithm, "version": k.Version, "addressQuota": k.Quota, "disabled": k.Disabled} {
+		if err := put(n, v); err != nil {
+			return nil, err
+		}
 	}
 	if err := put("created", k.Created); err != nil {
 		return nil, err
@@ -203,10 +206,12 @@ const (
 )
 
 type authContext struct {
-	mode    authMode
-	address string
-	key     string
-	master  bool
+	mode                         authMode
+	address                      string
+	item                         Key
+	claims                       claims
+	sessionID, csrf, fingerprint string
+	master                       bool
 }
 
 // App is deliberately standard-library-only for the HTTP control plane.
@@ -217,7 +222,7 @@ type App struct {
 	ui     http.Handler
 
 	mu      sync.RWMutex
-	watched map[string]map[string]struct{}
+	watched map[string]bool
 
 	seenMu sync.RWMutex
 	seen   map[string]map[string]struct{}
@@ -240,8 +245,7 @@ type App struct {
 	stopCh   chan struct{}
 	jobsWG   sync.WaitGroup
 
-	// 代理网关隧道空闲超时（纳秒），0 表示默认 60s
-	gatewayIdle atomic.Int64
+	security
 }
 
 func New(cfg Config) (*App, error) {
@@ -252,8 +256,8 @@ func New(cfg Config) (*App, error) {
 	a := &App{
 		cfg:      cfg,
 		mux:      http.NewServeMux(),
-		client:   &http.Client{Timeout: 15 * time.Second},
-		watched:  make(map[string]map[string]struct{}),
+		client:   &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
+		watched:  make(map[string]bool),
 		seen:     make(map[string]map[string]struct{}),
 		stats:    defaultStats(),
 		usage:    make(map[string]usageRow),
@@ -262,10 +266,14 @@ func New(cfg Config) (*App, error) {
 	}
 	a.rawSender = smtpRawSender
 	a.dkimSigner = a.signDKIM
-	a.gatewayIdle.Store(int64(2 * time.Second))
+	if err := a.initialize(); err != nil {
+		return nil, err
+	}
 	a.ui = newUI(cfg.UIFile).Handler()
 	a.loadState()
-	_ = a.migrateLegacyHistory()
+	if err := a.migrateLegacyHistory(); err != nil {
+		return nil, err
+	}
 	a.routes()
 	if !cfg.DisableJobs {
 		_, _ = a.scanHistory()
@@ -277,116 +285,102 @@ func New(cfg Config) (*App, error) {
 func (a *App) Handler() http.Handler { return a.countedHandler() }
 
 func (a *App) routes() {
-	a.mux.HandleFunc("GET /health", a.health)
-	a.mux.Handle("GET /", a.ui)
+	a.route("GET /health", a.health)
+	a.mux.Handle("GET /{$}", a.ui)
 	a.mux.Handle("GET /index.html", a.ui)
-	a.mux.HandleFunc("GET /auth", a.authRequest)
-	a.mux.HandleFunc("POST /auth", a.authRequest)
-	a.mux.HandleFunc("OPTIONS /auth", a.authRequest)
+	a.route("GET /auth", a.authRequest)
+	a.route("POST /auth", a.authRequest)
+	a.route("OPTIONS /auth", a.authRequest)
 
-	a.mux.HandleFunc("GET /api/domains", a.apiDomains)
-	a.mux.HandleFunc("GET /api/domains/status", a.apiDomainsStatus)
-	a.mux.HandleFunc("PUT /api/domains/{domain}", a.apiDomainToggle)
-	a.mux.HandleFunc("DELETE /api/domains/{domain}", a.apiDomainDelete)
-	a.mux.HandleFunc("GET /api/proxy/random", a.proxyRandom)
-	a.mux.HandleFunc("GET /api/proxy-pool", a.proxyPoolList)
-	a.mux.HandleFunc("POST /api/proxy-pool", a.proxyPoolAdd)
-	a.mux.HandleFunc("POST /api/proxy-pool/import", a.proxyPoolImport)
-	a.mux.HandleFunc("PUT /api/proxy-pool/{pid}", a.proxyPoolUpdate)
-	a.mux.HandleFunc("DELETE /api/proxy-pool", a.proxyPoolClear)
-	a.mux.HandleFunc("DELETE /api/proxy-pool/{pid}", a.proxyPoolDelete)
-	a.mux.HandleFunc("GET /api/keys", a.listKeys)
-	a.mux.HandleFunc("POST /api/keys", a.createKey)
-	a.mux.HandleFunc("PUT /api/keys/{kid}", a.updateKey)
-	a.mux.HandleFunc("DELETE /api/keys/{kid}", a.deleteKey)
-	a.mux.HandleFunc("GET /api/audit/overview", a.auditOverview)
-	a.mux.HandleFunc("GET /api/audit/mailbox/{name}", a.auditMailbox)
-	a.mux.HandleFunc("GET /api/audit/health", a.auditHealth)
-	a.mux.HandleFunc("GET /api/audit/recent", a.auditRecent)
-	a.mux.HandleFunc("GET /api/audit/recent/message", a.auditRecentMessage)
-	a.mux.HandleFunc("GET /api/audit/recent/message/raw", a.auditRecentMessageRaw)
-	a.mux.HandleFunc("GET /api/history/overview", a.historyOverview)
-	a.mux.HandleFunc("GET /api/history/messages", a.historyMessages)
-	a.mux.HandleFunc("GET /api/history/messages/{id}", a.historyMessageDetail)
-	a.mux.HandleFunc("DELETE /api/history/messages/{id}", a.historyMessageDelete)
-	a.mux.HandleFunc("GET /api/history/mailboxes", a.historyMailboxes)
-	a.mux.HandleFunc("POST /api/history/mailboxes", a.historyMailboxCreate)
-	a.mux.HandleFunc("PATCH /api/history/mailboxes/{id}", a.historyMailboxUpdate)
-	a.mux.HandleFunc("DELETE /api/history/mailboxes/{id}", a.historyMailboxDelete)
-	a.mux.HandleFunc("GET /api/history/sends", a.historySends)
-	a.mux.HandleFunc("PATCH /api/history/sends/{id}", a.historySendPatch)
-	a.mux.HandleFunc("PATCH /api/history/events", a.historyBatchPatch)
-	a.mux.HandleFunc("POST /api/history/cleanup/preview", a.historyCleanupPreview)
-	a.mux.HandleFunc("POST /api/history/cleanup", a.historyCleanup)
-	a.mux.HandleFunc("GET /api/history/settings", a.historySettingsHTTP)
-	a.mux.HandleFunc("PUT /api/history/settings", a.historySettingsHTTP)
-	a.mux.HandleFunc("GET /api/history/views", a.historySavedViewsHTTP)
-	a.mux.HandleFunc("POST /api/history/views", a.historySavedViewsHTTP)
-	a.mux.HandleFunc("DELETE /api/history/views", a.historySavedViewsHTTP)
-	a.mux.HandleFunc("POST /api/history/rescan", a.historyRescan)
-	a.mux.HandleFunc("GET /api/history/export", a.historyExport)
-	a.mux.HandleFunc("GET /api/wh", a.legacyWebhookList)
-	a.mux.HandleFunc("POST /api/wh", a.legacyWebhookCreate)
-	a.mux.HandleFunc("DELETE /api/wh/{wid}", a.legacyWebhookDelete)
-	a.mux.HandleFunc("POST /api/wh/{wid}/test", a.legacyWebhookTest)
-	a.mux.HandleFunc("POST /api/wh/watch", a.webhookWatch)
-	a.mux.HandleFunc("GET /v1/me/webhooks", a.yydsWebhookList)
-	a.mux.HandleFunc("POST /v1/me/webhooks", a.yydsWebhookCreate)
-	a.mux.HandleFunc("PATCH /v1/me/webhooks/{wid}", a.yydsWebhookPatch)
-	a.mux.HandleFunc("DELETE /v1/me/webhooks/{wid}", a.yydsWebhookDelete)
-	a.mux.HandleFunc("POST /v1/me/webhooks/{wid}/test", a.yydsWebhookTest)
-	a.mux.HandleFunc("POST /v1/me/webhooks/{wid}/rotate-secret", a.yydsWebhookRotate)
-	a.mux.HandleFunc("GET /v1/me/webhooks/{wid}/deliveries", a.yydsWebhookDeliveries)
-	a.mux.HandleFunc("GET /v1/domains", a.v1Domains)
-	a.mux.HandleFunc("GET /v1/plans", a.v1Plans)
-	a.mux.HandleFunc("GET /v1/pricing", a.v1Pricing)
-	a.mux.HandleFunc("GET /v1/domain-reward/config", a.v1DomainReward)
-	a.mux.HandleFunc("GET /v1/stats", a.v1Stats)
-	a.mux.HandleFunc("GET /v1/llms.txt", a.v1LLMSText)
-	a.mux.HandleFunc("GET /v1/openapi.json", a.v1OpenAPIJSON)
-	a.mux.HandleFunc("GET /v1/error-codes", a.v1ErrorCodes)
-	a.mux.HandleFunc("GET /v1/openapi.yaml", a.v1OpenAPIYAML)
-	a.mux.HandleFunc("POST /send", a.sendMailHTTP)
-	a.mux.HandleFunc("GET /send/log", a.sendLogHTTP)
+	a.route("GET /api/domains", a.apiDomains)
+	a.route("GET /api/domains/status", a.apiDomainsStatus)
+	a.route("PUT /api/domains/{domain}", a.apiDomainToggle)
+	a.route("DELETE /api/domains/{domain}", a.apiDomainDelete)
+	a.route("GET /api/keys", a.listKeys)
+	a.route("POST /api/keys", a.createKey)
+	a.route("PUT /api/keys/{kid}", a.updateKey)
+	a.route("DELETE /api/keys/{kid}", a.deleteKey)
+	a.route("GET /api/audit/overview", a.auditOverview)
+	a.route("GET /api/audit/mailbox/{name}", a.auditMailbox)
+	a.route("GET /api/audit/health", a.auditHealth)
+	a.route("GET /api/audit/recent", a.auditRecent)
+	a.route("GET /api/audit/recent/message", a.auditRecentMessage)
+	a.route("GET /api/audit/recent/message/raw", a.auditRecentMessageRaw)
+	a.route("GET /api/history/overview", a.historyOverview)
+	a.route("GET /api/history/messages", a.historyMessages)
+	a.route("GET /api/history/messages/{id}", a.historyMessageDetail)
+	a.route("DELETE /api/history/messages/{id}", a.historyMessageDelete)
+	a.route("GET /api/history/mailboxes", a.historyMailboxes)
+	a.route("POST /api/history/mailboxes", a.historyMailboxCreate)
+	a.route("PATCH /api/history/mailboxes/{id}", a.historyMailboxUpdate)
+	a.route("DELETE /api/history/mailboxes/{id}", a.historyMailboxDelete)
+	a.route("GET /api/history/sends", a.historySends)
+	a.route("PATCH /api/history/sends/{id}", a.historySendPatch)
+	a.route("PATCH /api/history/events", a.historyBatchPatch)
+	a.route("POST /api/history/cleanup/preview", a.historyCleanupPreview)
+	a.route("POST /api/history/cleanup", a.historyCleanup)
+	a.route("GET /api/history/settings", a.historySettingsHTTP)
+	a.route("PUT /api/history/settings", a.historySettingsHTTP)
+	a.route("GET /api/history/views", a.historySavedViewsHTTP)
+	a.route("POST /api/history/views", a.historySavedViewsHTTP)
+	a.route("DELETE /api/history/views", a.historySavedViewsHTTP)
+	a.route("POST /api/history/rescan", a.historyRescan)
+	a.route("GET /api/history/export", a.historyExport)
+	a.route("GET /api/wh", a.legacyWebhookList)
+	a.route("POST /api/wh", a.legacyWebhookCreate)
+	a.route("DELETE /api/wh/{wid}", a.legacyWebhookDelete)
+	a.route("POST /api/wh/{wid}/test", a.legacyWebhookTest)
+	a.route("POST /api/wh/watch", a.webhookWatch)
+	a.route("GET /v1/me/webhooks", a.yydsWebhookList)
+	a.route("POST /v1/me/webhooks", a.yydsWebhookCreate)
+	a.route("PATCH /v1/me/webhooks/{wid}", a.yydsWebhookPatch)
+	a.route("DELETE /v1/me/webhooks/{wid}", a.yydsWebhookDelete)
+	a.route("POST /v1/me/webhooks/{wid}/test", a.yydsWebhookTest)
+	a.route("POST /v1/me/webhooks/{wid}/rotate-secret", a.yydsWebhookRotate)
+	a.route("GET /v1/me/webhooks/{wid}/deliveries", a.yydsWebhookDeliveries)
+	a.route("GET /v1/domains", a.v1Domains)
+	a.route("GET /v1/plans", a.v1Plans)
+	a.route("GET /v1/pricing", a.v1Pricing)
+	a.route("GET /v1/domain-reward/config", a.v1DomainReward)
+	a.route("GET /v1/stats", a.v1Stats)
+	a.route("GET /v1/llms.txt", a.v1LLMSText)
+	a.route("GET /v1/openapi.json", a.v1OpenAPIJSON)
+	a.route("GET /v1/error-codes", a.v1ErrorCodes)
+	a.route("GET /v1/openapi.yaml", a.v1OpenAPIYAML)
+	a.route("POST /send", a.sendMailHTTP)
+	a.route("GET /send/log", a.sendLogHTTP)
 
 	// Register static paths before wildcard patterns. ServeMux resolves by
 	// specificity, but keeping this order documents the Python compatibility trap.
-	a.mux.HandleFunc("GET /v1/accounts/me", a.v1AccountMe)
-	a.mux.HandleFunc("POST /v1/accounts/wildcard", a.v1CreateAccount)
-	a.mux.HandleFunc("POST /v1/accounts", a.v1CreateAccount)
-	a.mux.HandleFunc("GET /v1/inboxes/{iid}", a.v1InboxDetail)
-	a.mux.HandleFunc("GET /v1/inboxes/{iid}/messages", a.v1InboxMessages)
-	a.mux.HandleFunc("GET /v1/accounts/{aid}", a.v1AccountDetail)
-	a.mux.HandleFunc("DELETE /v1/accounts/{aid}", a.v1AccountDelete)
-	a.mux.HandleFunc("GET /v1/messages/next", a.v1MessageNext)
-	a.mux.HandleFunc("POST /v1/messages/mark-read", a.v1MarkRead)
-	a.mux.HandleFunc("GET /v1/messages", a.v1Messages)
-	a.mux.HandleFunc("GET /v1/messages/{mid}", a.v1MessageDetail)
-	a.mux.HandleFunc("PATCH /v1/messages/{mid}", a.v1MessagePatch)
-	a.mux.HandleFunc("DELETE /v1/messages/{mid}", a.v1MessageDelete)
-	a.mux.HandleFunc("GET /v1/sources/{mid}", a.v1MessageSource)
-	a.mux.HandleFunc("POST /v1/token", a.v1TokenRefresh)
+	a.route("GET /v1/accounts/me", a.v1AccountMe)
+	a.route("POST /v1/accounts/wildcard", a.v1CreateAccount)
+	a.route("POST /v1/accounts", a.v1CreateAccount)
+	a.route("GET /v1/inboxes/{iid}", a.v1InboxDetail)
+	a.route("GET /v1/inboxes/{iid}/messages", a.v1InboxMessages)
+	a.route("GET /v1/accounts/{aid}", a.v1AccountDetail)
+	a.route("DELETE /v1/accounts/{aid}", a.v1AccountDelete)
+	a.route("GET /v1/messages/next", a.v1MessageNext)
+	a.route("POST /v1/messages/mark-read", a.v1MarkRead)
+	a.route("GET /v1/messages", a.v1Messages)
+	a.route("GET /v1/messages/{mid}", a.v1MessageDetail)
+	a.route("PATCH /v1/messages/{mid}", a.v1MessagePatch)
+	a.route("DELETE /v1/messages/{mid}", a.v1MessageDelete)
+	a.route("GET /v1/sources/{mid}", a.v1MessageSource)
+	a.route("POST /v1/token", a.v1TokenRefresh)
+	a.route("POST /v1/token/revoke", a.revoke)
+	a.route("POST /logout", a.logout)
+	a.route("DELETE /v1/messages", a.v1MessageDelete)
+	a.route("POST /api/domains/{domain}/challenge", a.verifyDomain)
+	a.route("POST /api/domains/{domain}/verify", a.verifyDomain)
+	a.route("GET /api/audit/events", a.auditEvents)
 }
 
 func (a *App) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (a *App) authRequest(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	ctx := a.authenticate(r)
-	if ctx.mode == authNone {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
 func (a *App) masterKey() string {
-	b, err := os.ReadFile(a.cfg.EnvFile)
+	b, err := readFile(a.cfg.EnvFile)
 	if err != nil {
 		return ""
 	}
@@ -409,99 +403,6 @@ func (a *App) loadKeys() []Key {
 		return nil
 	}
 	return doc.Keys
-}
-
-func (a *App) keyInfo(key string) (Key, bool, bool) {
-	if key == "" {
-		return Key{}, false, false
-	}
-	master := a.masterKey()
-	if master != "" && hmac.Equal([]byte(key), []byte(master)) {
-		return Key{}, true, true
-	}
-	now := float64(time.Now().Unix())
-	for _, item := range a.loadKeys() {
-		if !hmac.Equal([]byte(item.Value), []byte(key)) {
-			continue
-		}
-		if item.ExpiresAt != nil && now > *item.ExpiresAt {
-			return Key{}, false, false
-		}
-		return item, true, false
-	}
-	return Key{}, false, false
-}
-
-func (a *App) authenticate(r *http.Request) authContext {
-	if key := r.Header.Get("X-API-Key"); key != "" {
-		_, ok, master := a.keyInfo(key)
-		if ok {
-			a.recordUsage(key, clientIP(r))
-			return authContext{mode: authKey, key: key, master: master}
-		}
-		return authContext{}
-	}
-	authz := r.Header.Get("Authorization")
-	if !strings.HasPrefix(authz, "Bearer ") {
-		return authContext{}
-	}
-	token := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
-	if strings.HasPrefix(token, "tmp_") {
-		if address, ok := a.parseTempToken(token); ok {
-			return authContext{mode: authTemp, address: address}
-		}
-		return authContext{}
-	}
-	_, ok, master := a.keyInfo(token)
-	if ok {
-		a.recordUsage(token, clientIP(r))
-		return authContext{mode: authKey, key: token, master: master}
-	}
-	return authContext{}
-}
-
-func (a *App) tempToken(address string) string {
-	body := base64.RawURLEncoding.EncodeToString([]byte(address))
-	mac := hmac.New(sha256.New, []byte(a.masterKey()))
-	_, _ = mac.Write([]byte(address))
-	sig := hex.EncodeToString(mac.Sum(nil))[:16]
-	return "tmp_" + body + "." + sig
-}
-
-func (a *App) parseTempToken(token string) (string, bool) {
-	body, sig, ok := strings.Cut(token, ".")
-	if !ok || !strings.HasPrefix(body, "tmp_") || len(sig) != 16 {
-		return "", false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(body, "tmp_"))
-	if err != nil {
-		return "", false
-	}
-	address := string(raw)
-	mac := hmac.New(sha256.New, []byte(a.masterKey()))
-	_, _ = mac.Write([]byte(address))
-	expected := hex.EncodeToString(mac.Sum(nil))[:16]
-	if !hmac.Equal([]byte(expected), []byte(sig)) {
-		return "", false
-	}
-	return address, true
-}
-
-func (a *App) domainAllowed(key, address string) bool {
-	info, ok, master := a.keyInfo(key)
-	if !ok {
-		return false
-	}
-	if master || len(info.Domains) == 0 || !strings.Contains(address, "@") {
-		return true
-	}
-	domain := strings.SplitN(address, "@", 2)[1]
-	for _, allowed := range info.Domains {
-		if domain == allowed || strings.HasSuffix(domain, "."+allowed) {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *App) loadDomainMeta() (map[string]any, error) {
@@ -570,10 +471,8 @@ func (a *App) activeDomains() ([]string, map[string]map[string]any, error) {
 		if _, ok := enabledSet[domain]; !ok {
 			continue
 		}
-		if row, ok := healthResults[domain]; ok {
-			if valid, exists := row["valid"].(bool); exists && !valid {
-				continue
-			}
+		if !a.verified(domain) || !boolAny(healthResults[domain]["mx_ok"]) {
+			continue
 		}
 		active = append(active, domain)
 	}
@@ -606,6 +505,13 @@ func (a *App) apiDomains(w http.ResponseWriter, r *http.Request) {
 			sending = append(sending, domain)
 		}
 	}
+	meta["sendEnabled"] = a.sending
+	if !ctx.master {
+		active = filterDomains(active, ctx.item)
+		meta = map[string]any{"domains": active, "sending": []string{}, "invalid": []string{}, "sendEnabled": false}
+		writeJSON(w, 200, meta)
+		return
+	}
 	meta["domains"] = active
 	meta["invalid"] = invalid
 	meta["sending"] = sending
@@ -623,12 +529,7 @@ func (a *App) v1Domains(w http.ResponseWriter, _ *http.Request) {
 	}
 	rows := make([]map[string]any, 0, len(active))
 	for _, domain := range active {
-		valid := true
-		if row, ok := health[domain]; ok {
-			if v, ok := row["valid"].(bool); ok {
-				valid = v
-			}
-		}
+		valid := boolAny(health[domain]["mx_ok"])
 		rows = append(rows, map[string]any{
 			"id": domain, "domain": domain, "isPublic": true,
 			"isVerified": valid, "isMxValid": valid, "isCnameValid": false,
@@ -639,104 +540,6 @@ func (a *App) v1Domains(w http.ResponseWriter, _ *http.Request) {
 }
 
 var localPartRE = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
-var subdomainRE = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,62}[a-zA-Z0-9])?$`)
-
-func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
-	ctx := a.authenticate(r)
-	if ctx.mode == authNone {
-		v1Error(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
-		return
-	}
-	var body map[string]any
-	if err := decodeJSONBody(r.Body, &body); err != nil {
-		v1Error(w, http.StatusBadRequest, "invalid JSON body", "bad_request")
-		return
-	}
-	local := text(body["localPart"])
-	if local == "" {
-		legacy := text(body["address"])
-		if before, _, ok := strings.Cut(legacy, "@"); ok {
-			local = before
-		} else {
-			local = legacy
-		}
-	}
-	domain := text(body["domain"])
-	subdomain := text(body["subdomain"])
-	if subdomain == "" {
-		subdomain = text(body["subdomainLabel"])
-	}
-	// /v1/accounts/wildcard 强制通配子域（yyds 官方语义）；普通端点不传 subdomain
-	// 则创建根域名邮箱（apex，mode=fixed）——2026-08-05 用户需求
-	forceWildcard := r.URL.Path == "/v1/accounts/wildcard"
-	apex := subdomain == "" && !forceWildcard
-
-	active, _, _ := a.activeDomains()
-	if domain == "" {
-		if ctx.mode == authKey && !ctx.master {
-			info, ok, _ := a.keyInfo(ctx.key)
-			if ok && len(info.Domains) > 0 {
-				activeSet := stringSet(active)
-				for _, allowed := range info.Domains {
-					if _, ok := activeSet[allowed]; ok {
-						domain = allowed
-						break
-					}
-				}
-			}
-		}
-		if domain == "" {
-			if len(active) == 0 {
-				v1Error(w, http.StatusBadRequest, "no domains", "no_domains")
-				return
-			}
-			domain = active[0]
-		}
-	}
-	if ctx.mode == authKey && !a.domainAllowed(ctx.key, "x@"+domain) {
-		v1Error(w, http.StatusForbidden, "domain not allowed", "forbidden")
-		return
-	}
-	if _, ok := stringSet(active)[domain]; !ok {
-		v1Error(w, http.StatusBadRequest, "domain not available", "bad_domain")
-		return
-	}
-	if local == "" {
-		local = randomString(10)
-	}
-	if !apex && subdomain == "" {
-		subdomain = randomString(6)
-	}
-	if !localPartRE.MatchString(local) {
-		v1Error(w, http.StatusBadRequest, "localPart 格式无效（1-32 位字母数字 . _ -）", "bad_local")
-		return
-	}
-	if !apex && !subdomainRE.MatchString(subdomain) {
-		v1Error(w, http.StatusBadRequest, "subdomain 格式无效（字母数字与 . -，不能以 . - 开头结尾）", "bad_subdomain")
-		return
-	}
-	fullDomain := domain
-	mode := "fixed"
-	if !apex {
-		fullDomain = subdomain + "." + domain
-		mode = "wildcard"
-	}
-	address := local + "@" + fullDomain
-	a.watch(address)
-	a.bumpStat("v1_accounts_created", 1)
-	// History is best-effort: a storage/permission issue must never change the
-	// existing registration API's 201 contract.
-	_ = a.recordMailboxHistory(address, "api")
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"success": true,
-		"data": map[string]any{
-			"id": address, "address": address, "mode": mode,
-			"domain": fullDomain, "subdomain": subdomain, "token": a.tempToken(address),
-			"inboxType": "temp", "source": "api", "expiresAt": nil,
-			"isActive": true, "createdAt": time.Now().UTC().Format(time.RFC3339Nano),
-		},
-	})
-}
 
 func (a *App) v1AccountMe(w http.ResponseWriter, r *http.Request) {
 	ctx := a.authenticate(r)
@@ -748,12 +551,16 @@ func (a *App) v1AccountMe(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusBadRequest, "no temp inbox; use POST /v1/accounts first", "no_temp_inbox")
 		return
 	}
-	count := a.mailboxCount(ctx.address)
+	messages, ok := a.fetchMailbox(w, ctx.address)
+	if !ok {
+		return
+	}
+	count := len(messages)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"data": map[string]any{
 			"id": ctx.address, "address": ctx.address, "inboxType": "temp",
-			"source": "api", "expiresAt": nil, "isActive": true,
+			"source": "api", "expiresAt": ctx.claims.expiry(), "isActive": true,
 			"messageCount": count, "createdAt": "",
 		},
 	})
@@ -768,79 +575,11 @@ func (a *App) v1Messages(w http.ResponseWriter, r *http.Request) {
 	a.v1ListMessages(w, r, address)
 }
 
-func (a *App) mailboxCount(address string) int {
-	var messages []any
-	status, err := a.inbucketJSON(http.MethodGet, "/api/v1/mailbox/"+url.PathEscape(localPart(address)), &messages)
-	if err != nil || status < 200 || status >= 300 {
-		return 0
-	}
-	return len(messages)
-}
-
-func (a *App) inbucketJSON(method, path string, out any) (int, error) {
-	req, err := http.NewRequest(method, strings.TrimRight(a.cfg.InbucketURL, "/")+path, nil)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if out != nil && resp.ContentLength != 0 {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
-			return resp.StatusCode, err
-		}
-	}
-	return resp.StatusCode, nil
-}
-
-func (a *App) watch(address string) bool {
-	name := normalizeWatchAddress(address)
-	if name == "" {
-		return false
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, ok := a.watched[name]; !ok && len(a.watched) >= 2000 {
-		return false
-	}
-	if _, ok := a.watched[name]; !ok {
-		a.watched[name] = make(map[string]struct{})
-	}
-	return true
-}
-
-func normalizeWatchAddress(address string) string {
-	address = strings.ToLower(strings.TrimSpace(address))
-	if local, domain, ok := strings.Cut(address, "@"); ok {
-		local, domain = strings.TrimSpace(local), strings.TrimSpace(domain)
-		if local == "" || domain == "" {
-			return ""
-		}
-		return local + "@" + domain
-	}
-	return strings.TrimSpace(address)
-}
-
-func localPart(address string) string {
-	before, _, ok := strings.Cut(address, "@")
-	if ok {
-		return before
-	}
-	return address
-}
-
 func randomString(n int) string {
 	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 	buf := make([]byte, n)
 	raw := make([]byte, n)
-	if _, err := rand.Read(raw); err != nil {
-		for i := range buf {
-			buf[i] = alphabet[time.Now().UnixNano()%int64(len(alphabet))]
-		}
-		return string(buf)
-	}
+	rand.Read(raw)
 	for i, b := range raw {
 		buf[i] = alphabet[int(b)%len(alphabet)]
 	}
@@ -868,17 +607,6 @@ func decodeJSONBody(r io.Reader, dst any) error {
 		return nil
 	}
 	return err
-}
-
-func readJSON(path string, dst any) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	dec := json.NewDecoder(io.LimitReader(f, 16<<20))
-	dec.UseNumber()
-	return dec.Decode(dst)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

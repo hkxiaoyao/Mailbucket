@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/clawpai/mailbucket/internal/app"
+	"github.com/hkxiaoyao/Mailbucket/internal/app"
 )
 
 func TestImplicitTLSSMTPAuthAndRelay(t *testing.T) {

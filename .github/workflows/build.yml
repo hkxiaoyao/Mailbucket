@@ -39,7 +39,7 @@ jobs:
       - name: Compose 配置校验
         run: |
           docker compose -f compose.yaml config >/tmp/compose-all.yml
-          docker compose -f compose.mailbucket.yaml config >/tmp/compose-one.yml
+          INBUCKET_URL=http://inbucket:9000 docker compose -f compose.mailbucket.yaml config >/tmp/compose-one.yml
       - name: 前端语法检查
         shell: bash
         run: |
@@ -118,7 +118,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/hkxiaoyao/mailbucket
           tags: |
             type=ref,event=branch
             type=ref,event=tag
