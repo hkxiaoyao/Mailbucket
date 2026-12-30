@@ -41,3 +41,7 @@ export MAILGO_BACKUP_DIR="$PWD/snapshot-before"
 - 每个地址的备注（`label`）、标签（`tags`）、自定义过期时间（`expires_at`）与永不过期标记（`never_expire`）持久化在可选文件 `data/address_meta.json`（权限 `0600`），并同步镜像至 `mailbox_history.json` 的可选字段。
 - 后台定时清理到期地址时会复用现有删除流程清除上游邮箱、撤销关联 Token 与监听队列；标记为 `never_expire: true`（界面「置顶」）的地址不受全局测试清理和 TTL 淘汰影响。
 - 回退到旧版本时，`address_meta.json` 不会被读取，`mailbox_history.json` 新增的可选字段会被自动忽略，无需人工转换。
+
+## 定时备份配置（`backup_settings.json`）
+
+- 后台「设置 → 定时备份」配置持久化在可选文件 `data/backup_settings.json`（权限 `0600`），快照目录沿用现有 `manifest.json` SHA-256 校验格式，并将加密后的 `cloudflare.json`（仅密文 `enc: "v1"`，绝不含明文 Token）与新增扩展状态存放在快照的 `extra/` 子目录中，保持核心快照可直接用于 `-mode restore`。

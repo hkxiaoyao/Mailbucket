@@ -57,6 +57,10 @@ func auditAction(pattern string, b map[string]any) string {
 		return "cloudflare.test"
 	case "POST /api/cloudflare/rekey":
 		return "cloudflare.rekey"
+	case "PUT /api/backup/settings":
+		return "backup.settings"
+	case "POST /api/backup/run":
+		return "backup.run"
 	case "POST /api/domains/{domain}/verify":
 		return "domain.verify"
 	case "POST /api/domains/{domain}/challenge":

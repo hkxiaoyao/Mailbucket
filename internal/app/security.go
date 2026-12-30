@@ -351,6 +351,7 @@ func (a *App) blocked(bucket, ip string) int {
 	return 0
 }
 func (a *App) route(pattern string, handler http.HandlerFunc) {
+	a.registeredRoutes = append(a.registeredRoutes, pattern)
 	method, path, _ := strings.Cut(pattern, " ")
 	switch path {
 	case "/health", "/v1/domains", "/v1/plans", "/v1/pricing", "/v1/domain-reward/config", "/v1/stats", "/v1/llms.txt", "/v1/openapi.json", "/v1/error-codes", "/v1/openapi.yaml":
@@ -445,12 +446,12 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 			handler(w, r)
 			return
 		}
-		managed := strings.HasPrefix(path, "/api/") && path != "/api/wh/watch" && !(path == "/api/domains" && method == "GET") || strings.HasPrefix(path, "/v1/me/") || strings.HasPrefix(path, "/send")
+		managed := strings.HasPrefix(path, "/api/") && path != "/api/wh/watch" && !(path == "/api/domains" && method == "GET") || strings.HasPrefix(path, "/v1/me/") || strings.HasPrefix(path, "/send") || path == "/metrics"
 		if managed && !c.master || path == "/send" && !a.sending {
 			deny(w, 403)
 			return
 		}
-		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/v1/accounts/batch" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts" || path == "/api/cloudflare/rekey")
+		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/v1/accounts/batch" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts" || path == "/api/cloudflare/rekey" || path == "/api/backup/run")
 		if c.mode == authTemp {
 			scope := "read"
 			switch {
@@ -486,7 +487,7 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 		if (method == "GET" && (strings.HasPrefix(path, "/v1/messages") || strings.HasPrefix(path, "/v1/events") || strings.HasPrefix(path, "/v1/accounts") || strings.HasPrefix(path, "/v1/inboxes") || strings.HasPrefix(path, "/v1/sources") || strings.HasPrefix(path, "/api/audit/mailbox")) || path == "/v1/messages/mark-read") && a.limited(w, r, "READ", c.actor()) {
 			return
 		}
-		if strings.HasPrefix(path, "/api/keys") || strings.HasPrefix(path, "/api/domains") || strings.HasPrefix(path, "/api/cloudflare") || strings.HasPrefix(path, "/api/wh") && path != "/api/wh/watch" || strings.HasPrefix(path, "/v1/me/webhooks") {
+		if strings.HasPrefix(path, "/api/keys") || strings.HasPrefix(path, "/api/domains") || strings.HasPrefix(path, "/api/cloudflare") || strings.HasPrefix(path, "/api/backup") || strings.HasPrefix(path, "/api/wh") && path != "/api/wh/watch" || strings.HasPrefix(path, "/v1/me/webhooks") {
 			a.adminMu.Lock()
 			defer a.adminMu.Unlock()
 			if !a.adminStateOK(path) {

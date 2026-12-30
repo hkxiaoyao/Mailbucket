@@ -253,8 +253,10 @@ type App struct {
 	rrCounter      uint64
 
 	addrMetaMu sync.Mutex
+	backupMu   sync.Mutex
 
-	sse *sseHub
+	sse              *sseHub
+	registeredRoutes []string
 
 	sendMu     sync.RWMutex
 	rawSender  func(mx, from string, to []string, raw []byte) error
@@ -409,7 +411,16 @@ func (a *App) routes() {
 	a.route("DELETE /v1/messages", a.v1MessageDelete)
 	a.route("POST /api/domains/{domain}/challenge", a.verifyDomain)
 	a.route("POST /api/domains/{domain}/verify", a.verifyDomain)
+	a.route("GET /metrics", a.metricsHTTP)
+	a.route("GET /api/backup/settings", a.backupSettingsGetHTTP)
+	a.route("PUT /api/backup/settings", a.backupSettingsPutHTTP)
+	a.route("POST /api/backup/run", a.backupRunHTTP)
 	a.route("GET /api/audit/events", a.auditEvents)
+}
+
+// RegisteredRoutesForTest returns every route pattern registered through App.route.
+func (a *App) RegisteredRoutesForTest() []string {
+	return append([]string(nil), a.registeredRoutes...)
 }
 
 func (a *App) health(w http.ResponseWriter, _ *http.Request) {

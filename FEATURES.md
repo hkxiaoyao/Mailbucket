@@ -47,7 +47,14 @@ user@example.com
 
 ```http
 POST /v1/accounts
+POST /v1/accounts/batch
 ```
+
+智能选域、保留策略与标签：
+
+- `POST /v1/accounts` 支持可选 `platform` 与 `strategy`（`least_used` 默认、`round_robin`、`random`），未指定域名时自动从启用、健康且未被该平台标记的域名中选择并返回 `selection` 详情；
+- 支持可选 `expires_in`（秒，`0` 或 `-1` 为永不过期，缺省沿用全局保留）、`label`（备注，上限 100 字）与 `tags`（标签数组，最多 10 个、每个上限 24 字）；过期地址自动清理，永不过期地址不被全局清理误删；
+- `POST /v1/accounts/batch` 支持单次批量创建最多 100 个地址，逐项返回结果与失败原因。
 
 ### 随机子域邮箱
 
@@ -91,7 +98,7 @@ POST /v1/accounts/wildcard
 
 支持：
 
-- 自动刷新邮件；
+- 自动刷新邮件（通过 `GET /v1/events` SSE 实时推送，含 25s 心跳、`Last-Event-ID` 断线补发、连接数上限与慢消费者丢弃，保留手动刷新兜底）；
 - 手动刷新邮件；
 - 查看当前邮箱地址；
 - 邮件总数；
@@ -298,8 +305,9 @@ SMTP 会限制未认证中继和未授权 From 域名。
 
 - 域名列表；
 - 域名热添加（支持单个、数组、批量粘贴，原子写入 `domains.json`，立即生效无需重启）；
+- 域名统计与平台避让（持久化记录建地址数、收信数、最近使用时间，支持 `PUT /api/domains/platforms` / `PUT /api/domains/{domain}` 标记不可用平台）；
 - 域名自动规范化与校验（去空格、转小写、去尾点、去 `*.` 前缀，拒绝 URL、IP、通配符和畸形域名，单次上限 200 个）；
-- Cloudflare 自动同步 DNS（支持在后台「设置 → Cloudflare DNS 账号」配置多个 API Token 并兼容环境变量 `CLOUDFLARE_API_TOKEN`，配合 `MAILGO_MAIL_HOST` 按绑定域名优先并自动跨账号查找所属 Zone，确保 `<domain>` 与 `*.<domain>` 的 `MX 10` 记录存在，TTL 300；已有冲突 MX 仅报 `conflict` 不覆盖不删除，多账号同名 Zone 报 `ambiguous_zone` 提醒手动指定）；
+- Cloudflare 自动同步 DNS（后台配置的 Token 以主密码经 HKDF-SHA256 派生密钥 + AES-256-GCM 加密落盘，支持 `POST /api/cloudflare/rekey` 主密码变更重加密，兼容环境变量 `CLOUDFLARE_API_TOKEN`，配合 `MAILGO_MAIL_HOST` 按绑定域名优先并自动跨账号查找所属 Zone，确保 `<domain>` 与 `*.<domain>` 的 `MX 10` 记录存在，TTL 300；已有冲突 MX 仅报 `conflict` 不覆盖不删除，多账号同名 Zone 报 `ambiguous_zone` 提醒手动指定）；
 - 添加后异步触发 MX 健康检测；
 - 域名启用；
 - 域名停用；
@@ -321,6 +329,7 @@ SMTP 会限制未认证中继和未授权 From 域名。
 GET    /api/domains
 POST   /api/domains
 GET    /api/domains/status
+PUT    /api/domains/platforms
 PUT    /api/domains/{domain}
 DELETE /api/domains/{domain}
 POST   /api/domains/{domain}/challenge
@@ -330,7 +339,13 @@ POST   /api/cloudflare/accounts
 PUT    /api/cloudflare/accounts/{id}
 DELETE /api/cloudflare/accounts/{id}
 POST   /api/cloudflare/accounts/{id}/test
+POST   /api/cloudflare/rekey
 GET    /api/cloudflare/zones
+GET    /api/backup/settings
+PUT    /api/backup/settings
+POST   /api/backup/run
+GET    /metrics
+GET    /v1/events
 GET    /v1/domains
 ```
 
@@ -587,12 +602,14 @@ GET /v1/pricing
 - 单独部署 Inbucket 的 Docker 方式；
 - Go 本地编译运行；
 - systemd 服务模板；
-- 多阶段 Dockerfile；
+- 多阶段 Dockerfile（支持 `linux/amd64` + `linux/arm64` 多架构构建）；
 - distroless nonroot 运行镜像；
-- Linux amd64 构建；
-- GitHub Actions 测试；
-- GitHub Actions Docker 构建；
-- GHCR 镜像发布；
+- `CHANGELOG.md`（Keep a Changelog）与语义化 tag 发版流程；
+- `examples/` 标准库示例（`python_otp.py`、`node_otp.mjs`）；
+- `GET /metrics` 管理员运行指标；
+- 控制台定时备份设置与手动状态快照（含 `manifest.json` 校验，不含明文 Token）；
+- GitHub Actions 测试与 OpenAPI 双向一致性校验；
+- GitHub Actions 多架构 Docker 构建与 GHCR 镜像发布；
 - OpenAPI 文档；
 - MIT License。
 

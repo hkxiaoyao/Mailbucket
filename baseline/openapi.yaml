@@ -201,7 +201,7 @@ paths:
                     items: { $ref: "#/components/schemas/Domain" }
   /accounts:
     post:
-      summary: 创建临时收件箱（缺省使用根域，返回签名 temp token）
+      summary: 创建临时收件箱（缺省使用根域，支持智能选域、保留策略与标签）
       operationId: createAccount
       security:
         - apiKey: []
@@ -212,18 +212,23 @@ paths:
               type: object
               properties:
                 ttlSeconds: { type: integer, minimum: 1, maximum: 86400, default: 3600 }
+                expires_in: { type: integer, minimum: -1, maximum: 31536000, description: "地址保留秒数；0 或 -1 表示永不过期，缺省沿用全局保留" }
+                label: { type: string, maxLength: 100, description: "地址备注" }
+                tags: { type: array, maxItems: 10, items: { type: string, maxLength: 24 }, description: "地址标签" }
+                platform: { type: string, description: "目标平台标识，用于自动避开已标记不可用的域名" }
+                strategy: { type: string, enum: [least_used, round_robin, random], default: least_used }
                 scopes:
                   type: array
                   default: [read]
                   items: { type: string, enum: [read, seen, watch, delete_message, delete_account] }
                 localPart: { type: string, description: "前缀（1-32 字符），缺省随机" }
                 address: { type: string, description: "兼容字段：可含 @域名" }
-                domain: { type: string, description: "目标域名，缺省取可用域；若 Key 限定了域名范围则用范围内的" }
+                domain: { type: string, description: "目标域名，缺省按策略从可用域选择" }
                 subdomain: { type: string, description: "固定子域标签，留空使用根域" }
       responses:
         "429": {description: "quota_exceeded 或 rate_limited"}
         "201":
-          description: data = 创建的邮箱 + token
+          description: data = 创建的邮箱 + token + selection
           content:
             application/json:
               schema:
@@ -233,6 +238,35 @@ paths:
                   data: { $ref: "#/components/schemas/CreateAccountResponse" }
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /accounts/batch:
+    post:
+      summary: 批量创建临时收件箱（单次上限 100，逐项返回结果与失败原因）
+      operationId: createAccountBatch
+      security: [{apiKey: []}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                items: { type: array, maxItems: 100, items: { type: object } }
+      responses:
+        "200": { description: "data = { total, created, failed, results }" }
+  /events:
+    get:
+      summary: SSE 实时收件推送（支持 Last-Event-ID 补发与 25s 心跳）
+      operationId: streamEvents
+      security: [{apiKey: []}, {tempToken: []}]
+      parameters:
+        - { name: address, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "text/event-stream (event: message.received)" }
+        "429": { description: "too_many_connections 或 rate_limited" }
+  /openapi.yaml:
+    get:
+      summary: OpenAPI YAML 规范（公开）
+      responses:
+        "200": { description: text/yaml }
   /accounts/me:
     get:
       summary: 当前临时邮箱信息（需 temp token）
@@ -285,6 +319,382 @@ paths:
       security: [{apiKey: []}]
       responses:
         "200": {description: 最近 500 条匹配记录}
+  /health:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 健康检查（公开）
+      responses:
+        "200": {description: ok}
+  /auth:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 会话或密钥认证检查
+      responses:
+        "200": {description: 已认证}
+    post:
+      summary: 控制台密码登录并签发会话 Cookie 与 CSRF Token
+      responses:
+        "200": {description: 登录成功}
+    options:
+      summary: CORS 预检
+      responses:
+        "200": {description: ok}
+  /logout:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 退出当前控制台会话
+      responses:
+        "204": {description: 已退出}
+  /metrics:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 管理员运行指标（域名数、地址数、今日收信、Webhook 积压、健康检测）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 运行指标 JSON}
+  /send:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: Web 发信（需启用 MAILGO_SEND_ENABLED 且仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已投递}
+  /send/log:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 发件日志（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 发件记录}
+  /api/domains:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 动态可用域名列表
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 域名池}
+    post:
+      summary: 域名热添加与 Cloudflare 自动同步 MX（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 添加与同步结果}
+  /api/domains/status:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 域名全量状态、使用统计与平台标记（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 状态列表}
+  /api/domains/platforms:
+    servers: [{url: https://mail.example.com}]
+    put:
+      summary: 设置域名不可用平台标记（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+  /api/domains/{domain}:
+    servers: [{url: https://mail.example.com}]
+    put:
+      summary: 启停域名、发件权限或平台标记（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+    delete:
+      summary: 删除域名并 purge 关联地址与令牌（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/cloudflare/accounts:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: Cloudflare 账号列表（Token 脱敏，仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 账号列表}
+    post:
+      summary: 添加 Cloudflare 账号（AES-256-GCM 加密落盘，仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已创建}
+  /api/cloudflare/accounts/{id}:
+    servers: [{url: https://mail.example.com}]
+    put:
+      summary: 更新 Cloudflare 账号或轮换 Token（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+    delete:
+      summary: 删除 Cloudflare 账号（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/cloudflare/accounts/{id}/test:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 测试 Cloudflare Token 连通性（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 测试结果}
+  /api/cloudflare/rekey:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 主密码变更后重新加密 Cloudflare Token（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 重加密数量}
+  /api/cloudflare/zones:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 分页拉取 Cloudflare 账号下全部 Zone（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: Zone 列表}
+  /api/backup/settings:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 获取定时备份配置与快照列表（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 备份配置}
+    put:
+      summary: 更新定时备份配置（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已保存}
+  /api/backup/run:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 立即执行状态备份快照（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 快照路径}
+  /api/keys:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 子 Key 列表（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: Key 列表}
+    post:
+      summary: 创建子 Key（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 新 Key}
+  /api/keys/{kid}:
+    servers: [{url: https://mail.example.com}]
+    put:
+      summary: 更新或重置子 Key（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+    delete:
+      summary: 删除子 Key（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/audit/overview:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 审计总览统计（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 统计数据}
+  /api/audit/mailbox/{name}:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 管理员查看指定邮箱消息（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 邮件列表}
+  /api/audit/health:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 立即执行域名 MX 健康检测（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 健康检测结果}
+  /api/audit/recent:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 近期收发邮件（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 近期邮件}
+  /api/audit/recent/message:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 近期邮件详情（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 邮件详情}
+  /api/audit/recent/message/raw:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 近期邮件 RFC822 原文（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: RFC822 原文}
+  /api/history/overview:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 历史中心总览（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 总览数据}
+  /api/history/messages:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 历史收件列表（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 收件历史}
+  /api/history/messages/{id}:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 历史邮件详情（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 邮件详情}
+    delete:
+      summary: 删除历史邮件记录（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/history/mailboxes:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 历史邮箱列表（支持标签与置顶筛选，仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 邮箱列表}
+    post:
+      summary: 登记历史邮箱（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已登记}
+  /api/history/mailboxes/{id}:
+    servers: [{url: https://mail.example.com}]
+    patch:
+      summary: 编辑历史邮箱备注、标签、置顶与保留策略（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+    delete:
+      summary: 删除历史邮箱记录（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/history/sends:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 历史发件记录（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 发件历史}
+  /api/history/sends/{id}:
+    servers: [{url: https://mail.example.com}]
+    patch:
+      summary: 更新历史发件记录（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+  /api/history/events:
+    servers: [{url: https://mail.example.com}]
+    patch:
+      summary: 批量更新历史事件（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已更新}
+  /api/history/cleanup/preview:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 预览测试数据清理数量（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 预览数量}
+  /api/history/cleanup:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 清理测试历史数据（保护置顶永不过期地址，仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 清理统计}
+  /api/history/settings:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 获取历史设置（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 历史设置}
+    put:
+      summary: 更新历史设置（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已保存}
+  /api/history/views:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 获取保存的筛选视图（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 视图列表}
+    post:
+      summary: 保存筛选视图（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已保存}
+    delete:
+      summary: 删除筛选视图（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/history/rescan:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 重新扫描邮件历史（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 扫描状态}
+  /api/history/export:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 导出历史记录 JSON/CSV（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 导出数据}
+  /api/wh:
+    servers: [{url: https://mail.example.com}]
+    get:
+      summary: 兼容 Webhook 列表（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: Webhook 列表}
+    post:
+      summary: 创建兼容 Webhook（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已创建}
+  /api/wh/{wid}:
+    servers: [{url: https://mail.example.com}]
+    delete:
+      summary: 删除兼容 Webhook（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 已删除}
+  /api/wh/{wid}/test:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 测试兼容 Webhook（仅管理员）
+      security: [{apiKey: []}]
+      responses:
+        "200": {description: 测试结果}
+  /api/wh/watch:
+    servers: [{url: https://mail.example.com}]
+    post:
+      summary: 登记邮箱监听
+      security: [{apiKey: []}, {tempToken: []}]
+      responses:
+        "200": {description: 已登记}
   /token:
     post:
       summary: 刷新 temp token（旧 token 失效，范围和绝对到期时间不变）

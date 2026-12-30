@@ -2567,6 +2567,29 @@ button {
         <div id="whList" style="margin-top:14px"></div>
       </div>
 
+      <div class="card" id="backupCard">
+        <div class="card-head">
+          <i class="head-bar"></i>
+          <div>
+            <h2>定时备份</h2>
+            <p id="bkStatusHint">复用 manifest.json SHA-256 校验机制定期备份状态，Cloudflare Token 仅存密文</p>
+          </div>
+          <div class="head-right">
+            <button class="btn btn-secondary btn-sm" id="bkRunBtn" onclick="runBackupNow()">立即备份</button>
+          </div>
+        </div>
+        <div class="toolbar" id="bkForm">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text);cursor:pointer">
+            <input id="bkEnabled" type="checkbox"> 启用定时备份
+          </label>
+          <input class="input" id="bkIntervalHours" type="number" min="1" max="720" placeholder="间隔小时" style="width:120px" title="备份间隔（小时）">
+          <input class="input" id="bkRetainCount" type="number" min="1" max="100" placeholder="保留份数" style="width:120px" title="最多保留快照份数">
+          <input class="input grow" id="bkTargetDir" placeholder="目标目录（默认 ./data/backups）">
+          <button class="btn btn-primary" onclick="saveBackupSettings()">保存设置</button>
+        </div>
+        <div id="bkSnapshots" style="margin-top:12px"></div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <i class="head-bar"></i>
@@ -2838,6 +2861,7 @@ function showView(v) {
     renderStats();
     loadCFAccounts();
     loadWebhooks();
+    loadBackupSettings();
 
   }
   if (v === 'api') renderApiDoc();
@@ -2880,7 +2904,7 @@ function clearSession() {
   stopDomainsAuto();
   _recentCache = [];
   for (const key of Object.keys(COPY_CACHE)) delete COPY_CACHE[key];
-  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','cfAccList','cfZonePicker','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
+  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','cfAccList','cfZonePicker','bkSnapshots','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
     if ($(id)) $(id).innerHTML = '';
   }
   CF_ACCOUNTS = [];
@@ -4138,6 +4162,76 @@ async function deleteCFAccount(id, name) {
   }
 }
 
+async function loadBackupSettings() {
+  const form = $('bkForm'), snaps = $('bkSnapshots'), hint = $('bkStatusHint');
+  try {
+    const r = await sessionFetch('/api/backup/settings', { headers: {} });
+    if (r.status === 403) {
+      if (form) form.style.display = 'none';
+      if (snaps) snaps.innerHTML = '<div class="empty"><div>仅主密码可管理定时备份</div></div>';
+      return;
+    }
+    if (!r.ok) throw Error('加载失败');
+    const d = await r.json();
+    const s = d.data?.settings || {};
+    const list = d.data?.snapshots || [];
+    if (form) form.style.display = '';
+    if ($('bkEnabled')) $('bkEnabled').checked = !!s.enabled;
+    if ($('bkIntervalHours')) $('bkIntervalHours').value = s.interval_hours || 24;
+    if ($('bkRetainCount')) $('bkRetainCount').value = s.retain_count || 7;
+    if ($('bkTargetDir')) $('bkTargetDir').value = s.target_dir || '';
+    if (hint) {
+      hint.textContent = s.last_backup_at
+        ? '最近备份：' + (fmtTime(s.last_backup_at) || s.last_backup_at) + (s.last_error ? ' · 上次失败：' + s.last_error : ' · 共保留 ' + list.length + ' 份快照')
+        : '复用 manifest.json SHA-256 校验机制定期备份状态，Cloudflare Token 仅存密文';
+    }
+    if (snaps) {
+      snaps.innerHTML = list.length
+        ? '<div class="domain-res-dns">已有快照：' + list.map(x => esc(x)).join(' · ') + '</div>'
+        : '<div class="domain-res-dns">暂无快照，可点击右上角「立即备份」生成。</div>';
+    }
+  } catch {
+    if (snaps) snaps.innerHTML = '<div class="domain-res-dns">定时备份设置加载失败</div>';
+  }
+}
+
+async function saveBackupSettings() {
+  try {
+    const r = await sessionFetch('/api/backup/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        enabled: !!$('bkEnabled')?.checked,
+        interval_hours: Number($('bkIntervalHours')?.value || 24),
+        retain_count: Number($('bkRetainCount')?.value || 7),
+        target_dir: ($('bkTargetDir')?.value || '').trim()
+      })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw Error(d.error || '保存失败');
+    toast('定时备份设置已保存', 'ok');
+    loadBackupSettings();
+  } catch (e) {
+    toast(e.message || '保存失败', 'err');
+  }
+}
+
+async function runBackupNow() {
+  const btn = $('bkRunBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '备份中…'; }
+  try {
+    const r = await sessionFetch('/api/backup/run', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw Error(d.error || '备份失败');
+    toast('备份快照已生成', 'ok');
+    loadBackupSettings();
+  } catch (e) {
+    toast(e.message || '备份失败', 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '立即备份'; }
+  }
+}
+
 async function loadKeys() {
   try {
     const r = await sessionFetch('/api/keys', { headers: {} });
@@ -4530,6 +4624,10 @@ const API_DOCS = [
       ['POST', '/api/keys', '创建密钥', '创建子 Key', '仅主密码'],
       ['PUT', '/api/keys/{id}', '更新密钥', '改名或重置', '仅主密码'],
       ['DELETE', '/api/keys/{id}', '删除密钥', '立即失效', '仅主密码'],
+      ['GET', '/metrics', '运行指标', '域名数、地址数、今日收信、Webhook 队列积压、健康检测摘要', '仅主密码'],
+      ['GET', '/api/backup/settings', '备份配置', '读取定时备份间隔、保留份数、目标目录与快照列表', '仅主密码'],
+      ['PUT', '/api/backup/settings', '更新备份配置', '修改定时备份策略', '仅主密码'],
+      ['POST', '/api/backup/run', '立即备份', '生成带 manifest.json 校验的状态快照（不含明文 Token）', '仅主密码'],
       ['GET', '/api/audit/overview', '系统统计', '资源与业务统计', '仅主密码'],
       ['GET', '/api/audit/health', '域名健康', '立即检测 MX（含发件标记）', '仅主密码'],
       ['GET', '/api/wh', 'Webhook 列表', '已配置回调', '仅主密码'],

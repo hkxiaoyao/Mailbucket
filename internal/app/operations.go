@@ -130,6 +130,7 @@ func (a *App) startJobs() {
 					log.Print("counter flush failed")
 				}
 				a.purgeExpiredAddresses()
+				a.maybeRunScheduledBackup()
 			case <-proofTicker.C:
 				a.renewProofs()
 			case <-healthTicker.C:
