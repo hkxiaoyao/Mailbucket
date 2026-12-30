@@ -36,9 +36,10 @@ type fixture struct {
 	mailData        string
 	openAPI         string
 	historySettings string
-	proxy           string
 	inbucket        *httptest.Server
 	ibMu            sync.Mutex
+	calls           []string
+	cfg             app.Config
 	mailboxes       map[string][]map[string]any
 	sources         map[string]string
 	application     *app.App
@@ -62,7 +63,6 @@ func newFixture(t *testing.T) *fixture {
 		mailData:        filepath.Join(root, "mail"),
 		openAPI:         filepath.Join(root, "openapi.yaml"),
 		historySettings: filepath.Join(root, "history_settings.json"),
-		proxy:           filepath.Join(root, "proxy_pool.json"),
 		mailboxes:       make(map[string][]map[string]any),
 		sources:         make(map[string]string),
 	}
@@ -88,6 +88,12 @@ func newFixture(t *testing.T) *fixture {
 			"disabled.test": map[string]any{"domain": "disabled.test", "valid": true, "mx_ok": true, "wild_ok": true, "mx": "10 mail.example.com.", "wildcard_mx": "10 mail.example.com."},
 		},
 	})
+	// Ordinary requests use verified domains. Legacy migration cases remove this proof.
+	verified := map[string]any{}
+	for _, domain := range []string{"example.com", "example.net", "disabled.test"} {
+		verified[domain] = map[string]any{"verifiedAt": time.Now().UTC().Format(time.RFC3339), "value": "mailbucket-verification=fixture-" + domain}
+	}
+	mustWriteJSON(t, f.path(proofs), map[string]any{"domains": verified})
 	mustWriteJSON(t, f.usage, map[string]any{})
 	mustWriteJSON(t, f.stats, map[string]any{
 		"started_at": "2026-08-03 20:00:00", "v1_accounts_created": 12,
@@ -96,7 +102,6 @@ func newFixture(t *testing.T) *fixture {
 	mustWriteJSON(t, f.webhooks, map[string]any{"webhooks": []any{}})
 	mustWriteJSON(t, f.deliveries, map[string]any{"deliveries": []any{}})
 	mustWriteJSON(t, f.sendLog, map[string]any{"log": []any{}})
-	mustWriteJSON(t, f.proxy, map[string]any{"proxies": []any{}})
 	mustWrite(t, f.openAPI, "openapi: 3.1.0\ninfo:\n  title: test\n", 0o600)
 	if err := os.MkdirAll(f.mailData, 0o700); err != nil {
 		t.Fatal(err)
@@ -104,7 +109,7 @@ func newFixture(t *testing.T) *fixture {
 
 	f.inbucket = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/mailbox/"), "/")
+		parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/api/v1/mailbox/"), "/")
 		for i := range parts {
 			decoded, _ := url.PathUnescape(parts[i])
 			parts[i] = decoded
@@ -115,6 +120,7 @@ func newFixture(t *testing.T) *fixture {
 		}
 		f.ibMu.Lock()
 		defer f.ibMu.Unlock()
+		f.calls = append(f.calls, r.Method+" "+r.URL.Path)
 		switch {
 		case !strings.HasPrefix(r.URL.Path, "/api/v1/mailbox/"):
 			http.NotFound(w, r)
@@ -147,6 +153,10 @@ func newFixture(t *testing.T) *fixture {
 					kept = append(kept, msg)
 				}
 			}
+			if len(rows) == len(kept) {
+				http.NotFound(w, r)
+				return
+			}
 			f.mailboxes[mailbox] = kept
 			delete(f.sources, mailbox+"/"+parts[1])
 			w.WriteHeader(http.StatusNoContent)
@@ -157,6 +167,8 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(f.inbucket.Close)
 
 	cfg := app.Config{
+		ProxyFile:             f.path("proxy_pool.json"),
+		UIFile:                "../../prod/new_index.html",
 		EnvFile:               f.env,
 		KeysFile:              f.keys,
 		DomainsFile:           f.domains,
@@ -172,18 +184,19 @@ func newFixture(t *testing.T) *fixture {
 		HistorySettingsFile:   f.historySettings,
 		HistoryStateFile:      filepath.Join(root, "history_state.json"),
 		HistoryArchiveDir:     filepath.Join(root, "archive"),
-		ProxyFile:             f.proxy,
 		MailDataBase:          f.mailData,
 		InbucketURL:           f.inbucket.URL,
 		MailHost:              "mail.example.com",
 		DisableJobs:           true,
 		AllowPrivateWebhooks:  true,
 	}
+	f.cfg = cfg
 	application, err := app.New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	f.application = application
+	f.denyExternalMail()
 	f.handler = application.Handler()
 	return f
 }
@@ -206,6 +219,7 @@ func (f *fixture) seedMailbox(mailbox string, messages []map[string]any) {
 	defer f.ibMu.Unlock()
 	f.mailboxes[mailbox] = messages
 	for _, msg := range messages {
+		msg["mailbox"] = mailbox
 		id := textID(msg["id"])
 		f.sources[mailbox+"/"+id] = "Return-Path: <sender@example.com>\r\nSubject: " + fmt.Sprint(msg["subject"]) + "\r\n\r\nraw body"
 	}
@@ -248,7 +262,7 @@ func decode(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	var out map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-		t.Fatalf("decode status=%d body=%q: %v", w.Code, w.Body.String(), err)
+		t.Fatalf("decode status=%d body=%.150q: %v", w.Code, w.Body.String(), err)
 	}
 	return out
 }

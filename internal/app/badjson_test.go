@@ -9,7 +9,7 @@ import (
 
 // 畸形 JSON 必须回 400，不得静默按空 body 处理（P1-2 回归）
 func TestBadJSONReturns400(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	w := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", "{bad json")
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("bad JSON status=%d want 400 body=%s", w.Code, w.Body.String())
@@ -54,10 +54,7 @@ func TestDecodeJSONBodyTrailingGarbage(t *testing.T) {
 	f := newFixture(t)
 	// 尾随垃圾：第一个 JSON 合法但后面有非法内容
 	w := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"localPart":"ok1"} garbage`)
-	if w.Code == http.StatusCreated {
-		// 若实现只解析第一个对象，则仍应创建成功——不作为硬性断言，只记录
-		t.Logf("trailing garbage accepted (status=%d), 不阻断", w.Code)
-	} else if w.Code != http.StatusBadRequest {
+	if w.Code != http.StatusBadRequest {
 		t.Fatalf("unexpected status=%d", w.Code)
 	}
 }

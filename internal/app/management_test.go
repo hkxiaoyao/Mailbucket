@@ -42,8 +42,8 @@ func TestKeyManagementPreservesCompatibilityAndUnknownFields(t *testing.T) {
 	if listed["count"] != float64(1) || rows[0].(map[string]any)["calls"] != float64(9) {
 		t.Fatalf("list=%#v", listed)
 	}
-	if rows[0].(map[string]any)["value"] != childKey {
-		t.Fatalf("master must receive complete key: %#v", rows[0])
+	if _, exists := rows[0].(map[string]any)["value"]; exists {
+		t.Fatalf("list leaked key: %#v", rows[0])
 	}
 
 	w = request(t, f.handler, http.MethodPost, "/api/keys", masterKey, "", `{"name":"automation","domains":"example.com, example.net","expires_days":2}`)
@@ -100,7 +100,7 @@ func TestDomainManagementLinkageAndMetadataPreservation(t *testing.T) {
 	}})
 
 	w := request(t, f.handler, http.MethodGet, "/api/domains/status", childKey, "", "")
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child status access=%d", w.Code)
 	}
 	w = request(t, f.handler, http.MethodGet, "/api/domains/status", masterKey, "", "")
@@ -172,7 +172,7 @@ func TestAuditAndPublicCompatibilityEndpoints(t *testing.T) {
 	f := newFixture(t)
 
 	w := request(t, f.handler, http.MethodGet, "/api/audit/overview", childKey, "", "")
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child audit=%d", w.Code)
 	}
 	w = request(t, f.handler, http.MethodGet, "/api/audit/overview", masterKey, "", "")

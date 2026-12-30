@@ -22,7 +22,7 @@ import (
 )
 
 func TestImplicitTLSSMTPAuthAndRelay(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	certFile, keyFile := makeTestCertificate(t, f.root)
 	var sent []capturedSend
 	f.application.SetRawSenderForTest(func(mx, from string, to []string, raw []byte) error {
@@ -94,7 +94,7 @@ func TestImplicitTLSSMTPAuthAndRelay(t *testing.T) {
 }
 
 func TestImplicitTLSSMTPRejectsBadAuthAndUnauthorizedFromDomain(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	certFile, keyFile := makeTestCertificate(t, f.root)
 	f.application.SetRawSenderForTest(func(mx, from string, to []string, raw []byte) error { return nil })
 	f.application.SetMXLookupForTest(func(domain string) ([]string, error) {
@@ -143,7 +143,7 @@ func TestImplicitTLSSMTPRejectsBadAuthAndUnauthorizedFromDomain(t *testing.T) {
 }
 
 func TestImplicitTLSSMTPReturnsFailureWhenAllRecipientsFail(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	certFile, keyFile := makeTestCertificate(t, f.root)
 	f.application.SetRawSenderForTest(func(mx, from string, to []string, raw []byte) error {
 		return errors.New("downstream rejected")
@@ -186,7 +186,7 @@ func TestImplicitTLSSMTPReturnsFailureWhenAllRecipientsFail(t *testing.T) {
 }
 
 func TestImplicitTLSSMTPAuthLogin(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	certFile, keyFile := makeTestCertificate(t, f.root)
 	server, err := f.application.NewSMTPServer(app.SMTPConfig{Addr: "127.0.0.1:0", Domain: "mail.example.com", CertFile: certFile, KeyFile: keyFile})
 	if err != nil {

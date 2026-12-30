@@ -36,7 +36,7 @@ func TestYYDSWebhookCRUDSigningAndPersistentDeliveries(t *testing.T) {
 	defer receiver.Close()
 
 	w := request(t, f.handler, http.MethodPost, "/v1/me/webhooks", childKey, "", `{"url":"`+receiver.URL+`/hook","events":["message.received"]}`)
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child create=%d body=%s", w.Code, w.Body.String())
 	}
 	w = request(t, f.handler, http.MethodPost, "/v1/me/webhooks", masterKey, "", `{"url":"`+receiver.URL+`/hook","events":["message.received"]}`)
@@ -50,9 +50,9 @@ func TestYYDSWebhookCRUDSigningAndPersistentDeliveries(t *testing.T) {
 		t.Fatalf("created=%#v", created)
 	}
 
-	w = request(t, f.handler, http.MethodGet, "/v1/me/webhooks", childKey, "", "")
+	w = request(t, f.handler, http.MethodGet, "/v1/me/webhooks", masterKey, "", "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("list with child=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("master list=%d body=%s", w.Code, w.Body.String())
 	}
 	list := decode(t, w)["data"].(map[string]any)
 	row := list["webhooks"].([]any)[0].(map[string]any)
@@ -63,7 +63,7 @@ func TestYYDSWebhookCRUDSigningAndPersistentDeliveries(t *testing.T) {
 	address := "hookbox@ab12.example.com"
 	msg := messageFixture(9001, 1_700_000_099_000, "验证码 7788 webhook", "Sender <sender@example.com>", "verification code 7788")
 	msg["to"] = []any{"Hookbox <hookbox@ab12.example.com>"}
-	f.seedMailbox("hookbox", []map[string]any{msg})
+	f.seedMailbox(address, []map[string]any{msg})
 	w = request(t, f.handler, http.MethodPost, "/api/wh/watch", childKey, "", `{"address":"`+address+`"}`)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("out-of-scope watch=%d body=%s", w.Code, w.Body.String())
@@ -112,7 +112,7 @@ func TestYYDSWebhookCRUDSigningAndPersistentDeliveries(t *testing.T) {
 		t.Fatalf("duplicate delivery count=%d", receivedCount)
 	}
 
-	w = request(t, f.handler, http.MethodGet, "/v1/me/webhooks/"+id+"/deliveries", childKey, "", "")
+	w = request(t, f.handler, http.MethodGet, "/v1/me/webhooks/"+id+"/deliveries", masterKey, "", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("deliveries=%d body=%s", w.Code, w.Body.String())
 	}
@@ -183,7 +183,7 @@ func TestLegacyWebhookAPIAndTestDelivery(t *testing.T) {
 
 func TestWebhookWatchEnforcesTempTokenAddressScope(t *testing.T) {
 	f := newFixture(t)
-	w := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"localPart":"tempbox","domain":"example.com","subdomain":"ab12"}`)
+	w := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"scopes":["read","watch"],"localPart":"tempbox","domain":"example.com","subdomain":"ab12"}`)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create=%d body=%s", w.Code, w.Body.String())
 	}

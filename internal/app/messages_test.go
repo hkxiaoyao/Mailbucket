@@ -23,7 +23,7 @@ func messageFixture(id int, millis int64, subject, from, text string) map[string
 func TestMessageListingFiltersAndOldResponseShape(t *testing.T) {
 	f := newFixture(t)
 	address := "tester@ab12.example.com"
-	f.seedMailbox("tester", []map[string]any{
+	f.seedMailbox(address, []map[string]any{
 		messageFixture(101, 1_700_000_001_000, "验证码 1111 hello", "Alice <alice@example.com>", "code 1111"),
 		messageFixture(102, 1_700_000_002_000, "Welcome", "bob@example.com", "welcome"),
 		messageFixture(103, 1_700_000_003_000, "验证码 2222 again", "Carol <carol@example.com>", "code 2222"),
@@ -70,7 +70,7 @@ func TestMessageListingFiltersAndOldResponseShape(t *testing.T) {
 func TestNextDetailSeenRawAndDeleteContract(t *testing.T) {
 	f := newFixture(t)
 	address := "tester@ab12.example.com"
-	f.seedMailbox("tester", []map[string]any{
+	f.seedMailbox(address, []map[string]any{
 		messageFixture(101, 1_700_000_001_000, "验证码 1111 hello", "alice@example.com", "Your verification code is 1111"),
 		messageFixture(102, 1_700_000_002_000, "验证码 2222 hello", "bob@example.com", "Your verification code is 2222"),
 	})
@@ -118,9 +118,9 @@ func TestNextDetailSeenRawAndDeleteContract(t *testing.T) {
 func TestInboxAliasesTokenRefreshAndAccountDelete(t *testing.T) {
 	f := newFixture(t)
 	address := "tester@ab12.example.com"
-	f.seedMailbox("tester", []map[string]any{messageFixture(101, 1_700_000_001_000, "hello", "a@example.com", "text")})
+	f.seedMailbox(address, []map[string]any{messageFixture(101, 1_700_000_001_000, "hello", "a@example.com", "text")})
 
-	created := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"localPart":"tester","domain":"example.com","subdomain":"ab12"}`)
+	created := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"localPart":"tester","domain":"example.com","subdomain":"ab12","scopes":["read","delete_account"]}`)
 	token := decode(t, created)["data"].(map[string]any)["token"].(string)
 	hexID := hexAddress(address)
 
@@ -139,12 +139,13 @@ func TestInboxAliasesTokenRefreshAndAccountDelete(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.HasPrefix(decode(t, w)["data"].(map[string]any)["token"].(string), "tmp_") {
 		t.Fatalf("token refresh=%d body=%s", w.Code, w.Body.String())
 	}
+	fresh := decode(t, w)["data"].(map[string]any)["token"].(string)
 	w = request(t, f.handler, http.MethodPost, "/v1/token", "", token, `{"address":"other@ab12.example.com"}`)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("token scope refresh=%d body=%s", w.Code, w.Body.String())
 	}
 
-	w = request(t, f.handler, http.MethodDelete, "/v1/accounts/"+hexID, "", token, "")
+	w = request(t, f.handler, http.MethodDelete, "/v1/accounts/"+hexID, "", fresh, "")
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("account delete=%d body=%s", w.Code, w.Body.String())
 	}

@@ -52,13 +52,13 @@ func TestKeyUsageAndStatsAreRecordedAndFlushed(t *testing.T) {
 
 func TestAuditMailboxAndRecentMailSecurity(t *testing.T) {
 	f := newFixture(t)
-	f.seedMailbox("auditbox", []map[string]any{messageFixture(501, 1_700_000_010_000, "Audit code 4455", "audit@example.com", "code 4455")})
+	f.seedMailbox("auditbox@example.com", []map[string]any{messageFixture(501, 1_700_000_010_000, "Audit code 4455", "audit@example.com", "code 4455")})
 
-	w := request(t, f.handler, http.MethodGet, "/api/audit/mailbox/auditbox", childKey, "", "")
-	if w.Code != http.StatusUnauthorized {
+	w := request(t, f.handler, http.MethodGet, "/api/audit/mailbox/auditbox@example.com", childKey, "", "")
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child audit mailbox=%d", w.Code)
 	}
-	w = request(t, f.handler, http.MethodGet, "/api/audit/mailbox/auditbox", masterKey, "", "")
+	w = request(t, f.handler, http.MethodGet, "/api/audit/mailbox/auditbox@example.com", masterKey, "", "")
 	if w.Code != http.StatusOK || len(decode(t, w)["data"].([]any)) != 1 {
 		t.Fatalf("audit mailbox=%d body=%s", w.Code, w.Body.String())
 	}
@@ -67,7 +67,7 @@ func TestAuditMailboxAndRecentMailSecurity(t *testing.T) {
 	writeRawMail(t, filepath.Join(f.mailData, "b", "bounce.raw"), "postmaster@example.net", "target@ab12.example.com", "Delivery report", "failed")
 
 	w = request(t, f.handler, http.MethodGet, "/api/audit/recent", childKey, "", "")
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child recent=%d body=%s", w.Code, w.Body.String())
 	}
 	w = request(t, f.handler, http.MethodGet, "/api/audit/recent", masterKey, "", "")

@@ -13,7 +13,7 @@ import (
 )
 
 func TestHistoryAPIsClassifyCleanupAndPreserveContracts(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 
 	w := request(t, f.handler, http.MethodPost, "/v1/accounts", masterKey, "", `{"localPart":"historyuser","domain":"example.com","subdomain":"ab12"}`)
 	if w.Code != http.StatusCreated {
@@ -78,7 +78,7 @@ func TestHistoryAPIsClassifyCleanupAndPreserveContracts(t *testing.T) {
 	}
 
 	w = request(t, f.handler, http.MethodGet, "/api/history/settings", childKey, "", "")
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child settings=%d", w.Code)
 	}
 	w = request(t, f.handler, http.MethodPut, "/api/history/settings", masterKey, "", "{bad")
@@ -397,10 +397,9 @@ func TestHistorySavedViewsCRUD(t *testing.T) {
 
 func TestHistorySettingsGETReportsInitializationWriteFailure(t *testing.T) {
 	f := newFixture(t)
-	if err := os.Chmod(f.root, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(f.root, 0o700)
+	// The destination fits NAME_MAX but the atomic temporary name does not.
+	f.cfg.HistorySettingsFile = f.path(strings.Repeat("s", 250))
+	f.restart(t)
 	w := request(t, f.handler, http.MethodGet, "/api/history/settings", masterKey, "", "")
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("settings failure=%d body=%s", w.Code, w.Body.String())

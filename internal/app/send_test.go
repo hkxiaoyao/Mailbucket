@@ -16,7 +16,7 @@ type capturedSend struct {
 }
 
 func TestHTTPSendValidationDKIMLogAndRecentIntegration(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	var sent []capturedSend
 	f.application.SetRawSenderForTest(func(mx, from string, to []string, raw []byte) error {
 		sent = append(sent, capturedSend{MX: mx, From: from, To: append([]string(nil), to...), Raw: append([]byte(nil), raw...)})
@@ -33,7 +33,7 @@ func TestHTTPSendValidationDKIMLogAndRecentIntegration(t *testing.T) {
 	})
 
 	w := request(t, f.handler, http.MethodPost, "/send", childKey, "", `{"to":"user@recipient.test","subject":"hello","text":"body"}`)
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusForbidden {
 		t.Fatalf("child send=%d body=%s", w.Code, w.Body.String())
 	}
 
@@ -91,7 +91,7 @@ func TestHTTPSendValidationDKIMLogAndRecentIntegration(t *testing.T) {
 }
 
 func TestHTTPSendRejectsBadInputsAndPersistsFailures(t *testing.T) {
-	f := newFixture(t)
+	f := withSending(t)
 	f.application.SetRawSenderForTest(func(mx, from string, to []string, raw []byte) error {
 		return errors.New("upstream rejected")
 	})
