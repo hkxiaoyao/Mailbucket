@@ -299,7 +299,7 @@ SMTP 会限制未认证中继和未授权 From 域名。
 - 域名列表；
 - 域名热添加（支持单个、数组、批量粘贴，原子写入 `domains.json`，立即生效无需重启）；
 - 域名自动规范化与校验（去空格、转小写、去尾点、去 `*.` 前缀，拒绝 URL、IP、通配符和畸形域名，单次上限 200 个）；
-- Cloudflare 自动同步 DNS（从环境变量 `CLOUDFLARE_API_TOKEN` 读取 Token，配合 `MAILGO_MAIL_HOST` 自动查找所属 Zone 并确保 `<domain>` 与 `*.<domain>` 的 `MX 10` 记录存在，TTL 300；已有冲突 MX 仅报 `conflict` 不覆盖不删除）；
+- Cloudflare 自动同步 DNS（支持在后台「设置 → Cloudflare DNS 账号」配置多个 API Token 并兼容环境变量 `CLOUDFLARE_API_TOKEN`，配合 `MAILGO_MAIL_HOST` 按绑定域名优先并自动跨账号查找所属 Zone，确保 `<domain>` 与 `*.<domain>` 的 `MX 10` 记录存在，TTL 300；已有冲突 MX 仅报 `conflict` 不覆盖不删除，多账号同名 Zone 报 `ambiguous_zone` 提醒手动指定）；
 - 添加后异步触发 MX 健康检测；
 - 域名启用；
 - 域名停用；
@@ -325,15 +325,25 @@ PUT    /api/domains/{domain}
 DELETE /api/domains/{domain}
 POST   /api/domains/{domain}/challenge
 POST   /api/domains/{domain}/verify
+GET    /api/cloudflare/accounts
+POST   /api/cloudflare/accounts
+PUT    /api/cloudflare/accounts/{id}
+DELETE /api/cloudflare/accounts/{id}
+POST   /api/cloudflare/accounts/{id}/test
 GET    /v1/domains
 ```
 
 `POST /api/domains`（仅主密码 / 管理员会话，走 CSRF、限流与 `domain.add` 审计日志）：
 
 - 请求体支持三种输入：`{"domain":"example.com"}`、`{"domains":["a.com","b.com"]}`、`{"text":"a.com,b.com\nc.com"}`（逗号、空格、换行分隔）；
-- 可选字段：`"check": false` 跳过异步 MX 健康检测，`"dns_sync": false` 跳过 Cloudflare DNS 同步；
+- 可选字段：`"check": false` 跳过异步 MX 健康检测，`"dns_sync": false` 跳过 Cloudflare DNS 同步，`"cloudflare_account_id": "cf_..."` 指定使用的 Cloudflare 账号（留空则自动按绑定域名与 Zone 跨账号匹配）；
 - 新域名加入 `domains` 与 `enabled`（不自动开启 `sending`，仍需完成 TXT 所有权验证与 MX 健康检测后进入可用列表）；重复添加幂等，已停用域名会自动重新启用；
-- 响应返回 `added`、`existing`、`invalid`、`domains`、手动配置所需的 `dns_records`、逐域名的 `cloudflare_dns` 同步状态（`created` / `exists` / `conflict` / `zone_not_found` / `skipped_no_token` / `skipped_mail_host` / `error`）以及 `restart_required: false`；全部输入无效时返回 `400` 并携带 `invalid` 列表。
+- 响应返回 `added`、`existing`、`invalid`、`domains`、手动配置所需的 `dns_records`、逐域名的 `cloudflare_dns` 同步状态（`created` / `exists` / `conflict` / `ambiguous_zone` / `zone_not_found` / `skipped_no_token` / `skipped_mail_host` / `error`，含命中的 `account_id`/`account_name`）以及 `restart_required: false`；全部输入无效时返回 `400` 并携带 `invalid` 列表。
+
+`/api/cloudflare/accounts`（仅主密码 / 管理员会话，持久化至 `data/cloudflare.json`，权限 `0600`，Token 只写不回显）：
+
+- 支持多个 Cloudflare API Token 增删改查、启停、绑定域名范围与连通性测试（`POST /api/cloudflare/accounts/{id}/test`）；
+- 若同时配置了 `CLOUDFLARE_API_TOKEN` 环境变量，将作为只读兜底账号（`id: "env"`）共同参与列表显示与自动匹配。
 
 ## 10. DKIM
 

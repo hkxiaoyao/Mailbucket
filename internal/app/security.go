@@ -447,7 +447,7 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 			deny(w, 403)
 			return
 		}
-		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains")
+		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts")
 		if c.mode == authTemp {
 			scope := "read"
 			switch {
@@ -483,7 +483,7 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 		if (method == "GET" && (strings.HasPrefix(path, "/v1/messages") || strings.HasPrefix(path, "/v1/accounts") || strings.HasPrefix(path, "/v1/inboxes") || strings.HasPrefix(path, "/v1/sources") || strings.HasPrefix(path, "/api/audit/mailbox")) || path == "/v1/messages/mark-read") && a.limited(w, r, "READ", c.actor()) {
 			return
 		}
-		if strings.HasPrefix(path, "/api/keys") || strings.HasPrefix(path, "/api/domains") || strings.HasPrefix(path, "/api/wh") && path != "/api/wh/watch" || strings.HasPrefix(path, "/v1/me/webhooks") {
+		if strings.HasPrefix(path, "/api/keys") || strings.HasPrefix(path, "/api/domains") || strings.HasPrefix(path, "/api/cloudflare") || strings.HasPrefix(path, "/api/wh") && path != "/api/wh/watch" || strings.HasPrefix(path, "/v1/me/webhooks") {
 			a.adminMu.Lock()
 			defer a.adminMu.Unlock()
 			if !a.adminStateOK(path) {

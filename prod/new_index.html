@@ -2245,6 +2245,9 @@ button {
         <div class="domain-add-box" id="domainAddBox" style="display:none">
           <div class="toolbar" style="align-items:flex-start">
             <textarea class="input grow domain-add-input" id="newDomainsInput" rows="2" placeholder="输入域名（支持逗号、空格或换行批量粘贴；回车提交，Shift+回车换行）" onkeydown="onDomainInputKey(event)"></textarea>
+            <select class="select" id="domainCfAccount" style="width:auto;min-width:170px;max-width:240px">
+              <option value="">CF 账号：自动匹配</option>
+            </select>
             <button class="btn btn-primary" id="domainAddBtn" onclick="addDomains()">添加域名</button>
           </div>
           <div id="domainAddResult"></div>
@@ -2483,6 +2486,23 @@ button {
         </div>
       </div>
 
+      <div class="card" id="cfCard">
+        <div class="card-head">
+          <i class="head-bar"></i>
+          <div>
+            <h2>Cloudflare DNS 账号</h2>
+            <p id="cfMailHostHint">支持配置多个 Cloudflare API Token（Zone:Read + DNS:Edit），添加域名时自动按 Zone 匹配同步 MX</p>
+          </div>
+        </div>
+        <div class="toolbar" id="cfForm">
+          <input class="input" id="cfAccName" placeholder="账号备注（如：主号）" style="width:150px">
+          <input class="input grow" id="cfAccToken" type="password" autocomplete="new-password" placeholder="Cloudflare API Token（只写不回显）">
+          <input class="input grow" id="cfAccDomains" placeholder="绑定域名（可选，逗号分隔，留空自动跨号匹配）">
+          <button class="btn btn-primary" id="cfAddBtn" onclick="addCFAccount()">添加账号</button>
+        </div>
+        <div id="cfAccList" style="margin-top:14px"></div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <i class="head-bar green"></i>
@@ -2537,7 +2557,7 @@ button {
 
 <script>
 const K = 'mail198_apikey', M = 'mail198_prefix', MA = 'mail198_mailbox_address', R = 'mail198_read', H = 'mail198_history', T = 'mail198_theme', V = 'mail198_view';
-let DOMAINS = [], MAILS = [], FILTER = 'all', SEL = new Set(), DETAIL_ID = null, reqSeq = 0, refreshBusy = false, autoTimer = null, IS_MASTER = false, apiCacheAt = 0, AUDIT_QUERY = '', SENDING = [], domainsTimer = null;
+let DOMAINS = [], MAILS = [], FILTER = 'all', SEL = new Set(), DETAIL_ID = null, reqSeq = 0, refreshBusy = false, autoTimer = null, IS_MASTER = false, apiCacheAt = 0, AUDIT_QUERY = '', SENDING = [], domainsTimer = null, CF_ACCOUNTS = [];
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2748,6 +2768,7 @@ function showView(v) {
     loadSendLog();
   }
   if (v === 'domains') {
+    loadCFAccounts(true);
     renderDomains();
     startDomainsAuto();
   } else {
@@ -2767,6 +2788,7 @@ function showView(v) {
   }
   if (v === 'settings') {
     renderStats();
+    loadCFAccounts();
     loadWebhooks();
 
   }
@@ -2810,9 +2832,11 @@ function clearSession() {
   stopDomainsAuto();
   _recentCache = [];
   for (const key of Object.keys(COPY_CACHE)) delete COPY_CACHE[key];
-  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
+  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','cfAccList','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
     if ($(id)) $(id).innerHTML = '';
   }
+  CF_ACCOUNTS = [];
+  if ($('domainCfAccount')) $('domainCfAccount').innerHTML = '<option value="">CF 账号：自动匹配</option>';
   for (const field of document.querySelectorAll('#mainApp input:not([type=checkbox]), #mainApp textarea')) field.value = '';
   $('addrText').textContent = '';
   $('addrText').dataset.addr = '';
@@ -3306,21 +3330,25 @@ function onDomainInputKey(e) {
 
 function describeCFStatus(cf) {
   if (!cf) return { label: '未执行 CF 同步，需手动配 DNS', cls: 'warn', manual: true };
+  const where = [cf.account_name, cf.zone_name].filter(Boolean).join(' · ');
+  const suffix = where ? ' (' + where + ')' : '';
   switch (cf.status) {
     case 'created':
-      return { label: 'CF DNS 已自动写入' + (cf.zone_name ? ' (' + cf.zone_name + ')' : ''), cls: 'ok', manual: false };
+      return { label: 'CF DNS 已自动写入' + suffix, cls: 'ok', manual: false };
     case 'exists':
-      return { label: 'CF DNS 已存在' + (cf.zone_name ? ' (' + cf.zone_name + ')' : ''), cls: 'ok', manual: false };
+      return { label: 'CF DNS 已存在' + suffix, cls: 'ok', manual: false };
     case 'conflict':
-      return { label: 'CF DNS 冲突（保留原 MX，未覆盖）', cls: 'warn', manual: true };
+      return { label: 'CF DNS 冲突（保留原 MX，未覆盖）' + suffix, cls: 'warn', manual: true };
+    case 'ambiguous_zone':
+      return { label: cf.error || '多个 CF 账号存在同名 Zone，请手动指定账号', cls: 'warn', manual: true };
     case 'zone_not_found':
-      return { label: '未找到所属 CF Zone，需手动配 DNS', cls: 'warn', manual: true };
+      return { label: '未找到所属 CF Zone' + (cf.account_name ? ' (' + cf.account_name + ')' : '') + '，需手动配 DNS', cls: 'warn', manual: true };
     case 'skipped_no_token':
-      return { label: '未配置 CF Token，需手动配 DNS', cls: 'warn', manual: true };
+      return { label: '未配置 CF 账号/Token，需手动配 DNS', cls: 'warn', manual: true };
     case 'skipped_mail_host':
       return { label: '邮件主机为默认值，跳过 CF 同步', cls: 'warn', manual: true };
     case 'error':
-      return { label: 'CF 同步失败' + (cf.error ? '：' + cf.error : ''), cls: 'err', manual: true };
+      return { label: 'CF 同步失败' + suffix + (cf.error ? '：' + cf.error : ''), cls: 'err', manual: true };
     default:
       return { label: cf.status || '需手动配 DNS', cls: 'warn', manual: true };
   }
@@ -3398,10 +3426,13 @@ async function addDomains() {
   btn.disabled = true;
   btn.textContent = '添加中…';
   try {
+    const payload = { text };
+    const cfAcc = $('domainCfAccount')?.value || '';
+    if (cfAcc) payload.cloudflare_account_id = cfAcc;
     const r = await sessionFetch('/api/domains', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text })
+      body: JSON.stringify(payload)
     });
     if (r.status === 403) {
       toast('仅主密码可添加域名', 'err');
@@ -3598,6 +3629,193 @@ async function deleteDomain(d) {
     toast('已删除 ' + d, 'ok');
     await loadDomains(true);
     renderDomains();
+  } catch (e) {
+    toast('删除失败：' + e.message, 'err');
+  }
+}
+
+function syncCFSelect() {
+  const sel = $('domainCfAccount');
+  if (!sel) return;
+  const prev = sel.value;
+  const enabled = CF_ACCOUNTS.filter(a => a.enabled);
+  sel.innerHTML = '<option value="">CF 账号：自动匹配' + (enabled.length ? ' (' + enabled.length + ')' : '') + '</option>' +
+    enabled.map(a => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.token_hint || '')})</option>`).join('');
+  if (enabled.some(a => a.id === prev)) sel.value = prev;
+}
+
+async function loadCFAccounts(silent = false) {
+  const list = $('cfAccList'), form = $('cfForm'), hint = $('cfMailHostHint');
+  try {
+    const r = await sessionFetch('/api/cloudflare/accounts', { headers: {} });
+    if (r.status === 403) {
+      CF_ACCOUNTS = [];
+      syncCFSelect();
+      if (form) form.style.display = 'none';
+      if (list) list.innerHTML = '<div class="empty"><div>仅主密码可管理 Cloudflare 账号</div></div>';
+      return;
+    }
+    if (!r.ok) throw Error('加载失败');
+    const d = await r.json();
+    const data = d.data || {};
+    CF_ACCOUNTS = data.accounts || [];
+    syncCFSelect();
+    if (form) form.style.display = '';
+    if (hint) {
+      const mh = data.mail_host || 'mail.example.com';
+      hint.textContent = data.mail_host_ready
+        ? '当前邮件主机：' + mh + ' · 支持多 Cloudflare 账号，按绑定域名优先并自动跨号查 Zone 同步 MX'
+        : '当前邮件主机为默认值 (' + mh + ')，需配置 MAILGO_MAIL_HOST 才会自动写入 MX';
+    }
+    if (!list) return;
+    if (!CF_ACCOUNTS.length) {
+      list.innerHTML = '<div class="empty"><div>尚未配置 Cloudflare 账号<br>添加 API Token（Zone:Read + DNS:Edit）后，热添加域名将自动写入 MX 记录</div></div>';
+      return;
+    }
+    list.innerHTML = CF_ACCOUNTS.map(a => `
+      <div class="key-row">
+        <div>
+          <div class="key-name">${esc(a.name)}</div>
+          <div class="key-meta">
+            ${a.source === 'env' ? '环境变量' : '后台配置'}
+            · ${a.enabled ? '<span style="color:var(--green)">已启用</span>' : '<span style="color:var(--dim)">已停用</span>'}
+            ${a.created_at ? ' · ' + esc(a.created_at) : ''}
+          </div>
+        </div>
+        <div class="key-value">${esc(a.token_hint || '****')}</div>
+        <div class="key-meta">${a.domains?.length ? '限：' + esc(a.domains.join(', ')) : '自动匹配全部 Zone'}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+          <button class="btn btn-secondary btn-sm" onclick="testCFAccount('${esc(a.id)}')">测试</button>
+          ${a.readonly ? '' : `
+            <button class="btn btn-ghost btn-sm" onclick="toggleCFAccount('${esc(a.id)}',${!a.enabled})">${a.enabled ? '停用' : '启用'}</button>
+            <button class="btn btn-ghost btn-sm" onclick="editCFAccountDomains('${esc(a.id)}','${esc((a.domains || []).join(','))}')">绑定域名</button>
+            <button class="btn btn-ghost btn-sm" onclick="rotateCFAccountToken('${esc(a.id)}','${esc(a.name)}')">换 Token</button>
+            <button class="btn btn-danger-ghost btn-sm" onclick="deleteCFAccount('${esc(a.id)}','${esc(a.name)}')">删除</button>
+          `}
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    if (!silent && list) list.innerHTML = '<div class="empty"><div>加载 Cloudflare 账号失败</div></div>';
+  }
+}
+
+async function addCFAccount() {
+  const name = ($('cfAccName')?.value || '').trim();
+  const token = ($('cfAccToken')?.value || '').trim();
+  const domains = ($('cfAccDomains')?.value || '').trim();
+  if (!token) {
+    toast('请输入 Cloudflare API Token', 'err');
+    return;
+  }
+  const btn = $('cfAddBtn');
+  btn.disabled = true;
+  try {
+    const r = await sessionFetch('/api/cloudflare/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: name || 'Cloudflare', token, domains })
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || ('添加失败 ' + r.status));
+    $('cfAccName').value = '';
+    $('cfAccToken').value = '';
+    $('cfAccDomains').value = '';
+    toast('Cloudflare 账号已添加', 'ok');
+    await loadCFAccounts();
+  } catch (e) {
+    toast(e.message || '添加失败', 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testCFAccount(id) {
+  try {
+    toast('正在测试 Cloudflare Token…');
+    const r = await sessionFetch('/api/cloudflare/accounts/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || ('测试失败 ' + r.status));
+    const count = d.data?.zones_count ?? 0;
+    const sample = (d.data?.zones || []).slice(0, 3).join(', ');
+    toast('连接成功：可见 ' + count + ' 个 Zone' + (sample ? ' (' + sample + (count > 3 ? '…' : '') + ')' : ''), 'ok');
+  } catch (e) {
+    toast('测试失败：' + e.message, 'err');
+  }
+}
+
+async function toggleCFAccount(id, enabled) {
+  try {
+    const r = await sessionFetch('/api/cloudflare/accounts/' + encodeURIComponent(id), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || '操作失败');
+    toast(enabled ? '已启用 Cloudflare 账号' : '已停用 Cloudflare 账号', 'ok');
+    await loadCFAccounts();
+  } catch (e) {
+    toast(e.message || '操作失败', 'err');
+  }
+}
+
+async function editCFAccountDomains(id, cur) {
+  const val = await promptUI({
+    title: '修改绑定域名范围',
+    message: '逗号分隔域名，命中时优先走此账号；留空表示自动跨号查 Zone',
+    value: cur || ''
+  });
+  if (val === null) return;
+  try {
+    const r = await sessionFetch('/api/cloudflare/accounts/' + encodeURIComponent(id), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domains: val })
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || '保存失败');
+    toast('绑定域名已更新', 'ok');
+    await loadCFAccounts();
+  } catch (e) {
+    toast(e.message || '保存失败', 'err');
+  }
+}
+
+async function rotateCFAccountToken(id, name) {
+  const val = await promptUI({
+    title: '更换 Token · ' + name,
+    message: '输入新的 Cloudflare API Token（原 Token 将被覆盖，不会明文回显）',
+    value: ''
+  });
+  if (!val) return;
+  try {
+    const r = await sessionFetch('/api/cloudflare/accounts/' + encodeURIComponent(id), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: val })
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || '更新失败');
+    toast('Token 已更新', 'ok');
+    await loadCFAccounts();
+  } catch (e) {
+    toast(e.message || '更新失败', 'err');
+  }
+}
+
+async function deleteCFAccount(id, name) {
+  if (!await confirmUI({
+    title: '删除 Cloudflare 账号 ' + name + '？',
+    message: '删除后该账号不再参与自动 DNS 同步，已有 DNS 记录不受影响。',
+    icon: '⌫',
+    confirmText: '删除账号',
+    danger: true
+  })) return;
+  try {
+    await api('/api/cloudflare/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('已删除 Cloudflare 账号', 'ok');
+    await loadCFAccounts();
   } catch (e) {
     toast('删除失败：' + e.message, 'err');
   }
@@ -3977,7 +4195,12 @@ const API_DOCS = [
       ['POST','/api/domains/{domain}/verify','验证域名','核对 TXT 记录','仅主密码'],
       ['GET','/api/audit/events','安全事件','按 action、result 或 actorId 筛选','仅主密码'],
       ['GET', '/api/domains', '动态域名列表', 'domains=启用+有效，invalid=停用/无效，sending=可发件', 'Key 或 Bearer'],
-      ['POST', '/api/domains', '热添加域名', 'body:{domain|domains|text,check?,dns_sync?}；立即写入 domains.json 并可选同步 CF MX', '仅主密码'],
+      ['POST', '/api/domains', '热添加域名', 'body:{domain|domains|text,check?,dns_sync?,cloudflare_account_id?}；立即写入 domains.json 并可选同步 CF MX', '仅主密码'],
+      ['GET', '/api/cloudflare/accounts', 'CF 账号列表', '查看已配置的 Cloudflare 账号（Token 脱敏）', '仅主密码'],
+      ['POST', '/api/cloudflare/accounts', '添加 CF 账号', 'body:{name,token,domains?,enabled?}；支持多账号自动按 Zone 匹配', '仅主密码'],
+      ['PUT', '/api/cloudflare/accounts/{id}', '更新 CF 账号', '修改名称、启停、绑定域名或轮换 Token', '仅主密码'],
+      ['DELETE', '/api/cloudflare/accounts/{id}', '删除 CF 账号', '移除后台配置的 Cloudflare 账号', '仅主密码'],
+      ['POST', '/api/cloudflare/accounts/{id}/test', '测试 CF 账号', '校验 Token 有效性并返回可见 Zone 数量', '仅主密码'],
       ['GET', '/api/domains/status', '域名状态', '全量状态含 enabled/sending，仅主密码', '仅主密码'],
       ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool}；开发件自动启用域名', '仅主密码'],
       ['DELETE', '/api/domains/{domain}', '删除域名', '移除域名及全部关联权限', '仅主密码'],

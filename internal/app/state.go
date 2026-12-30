@@ -231,6 +231,11 @@ func (a *App) adminStateOK(path string) bool {
 			return false
 		}
 	}
+	if strings.HasPrefix(path, "/api/cloudflare") {
+		if _, err := a.readCloudflareDocument(); err != nil {
+			return false
+		}
+	}
 	return true
 }
 func (a *App) collect() (map[string]json.RawMessage, error) {

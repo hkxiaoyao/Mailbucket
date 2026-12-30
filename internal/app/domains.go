@@ -376,6 +376,33 @@ func (a *App) apiDomainsAdd(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	cfAccountID := ""
+	if v, ok := body["cloudflare_account_id"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok": false, "success": false, "error": "cloudflare_account_id 必须是字符串", "errorCode": "bad_request", "invalid": []string{},
+			})
+			return
+		}
+		cfAccountID = strings.TrimSpace(s)
+	}
+	var cfAccounts []CloudflareAccount
+	if dnsSync {
+		cfAccounts, err = a.resolveCloudflareAccounts(cfAccountID)
+		if err != nil {
+			code := "bad_cloudflare_account"
+			statusCode := http.StatusBadRequest
+			if cfAccountID == "" {
+				code = "unavailable"
+				statusCode = http.StatusServiceUnavailable
+			}
+			writeJSON(w, statusCode, map[string]any{
+				"ok": false, "success": false, "error": err.Error(), "errorCode": code, "invalid": []string{},
+			})
+			return
+		}
+	}
 	rawInputs, err := extractDomainInputs(body)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
@@ -472,7 +499,7 @@ func (a *App) apiDomainsAdd(w http.ResponseWriter, r *http.Request) {
 	dnsRecords := buildManualDNSRecords(validDomains, a.mailHost())
 	cfResults := make([]cloudflareDNSResult, 0)
 	if dnsSync {
-		cfResults = a.syncCloudflareDNS(r.Context(), validDomains)
+		cfResults = a.syncCloudflareDNS(r.Context(), validDomains, cfAccounts, cfAccountID != "")
 	}
 	if check {
 		a.triggerHealthCheck()

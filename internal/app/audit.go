@@ -47,6 +47,14 @@ func auditAction(pattern string, b map[string]any) string {
 		return "token.revoke"
 	case "POST /api/domains":
 		return "domain.add"
+	case "POST /api/cloudflare/accounts":
+		return "cloudflare.create"
+	case "PUT /api/cloudflare/accounts/{id}":
+		return "cloudflare.update"
+	case "DELETE /api/cloudflare/accounts/{id}":
+		return "cloudflare.delete"
+	case "POST /api/cloudflare/accounts/{id}/test":
+		return "cloudflare.test"
 	case "POST /api/domains/{domain}/verify":
 		return "domain.verify"
 	case "POST /api/domains/{domain}/challenge":
