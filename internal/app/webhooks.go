@@ -228,8 +228,24 @@ func (a *App) yydsWebhookTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := map[string]any{"event": "test", "message": "测试回调", "time": time.Now().Format("2006-01-02 15:04:05")}
+	ctx := a.authenticate(r)
+	audit := func(result, id string) error {
+		return a.audit(ctx, a.clientIP(r), "webhook.delivery", "hook:"+hashOf(webhook.ID)[:16], result, "test", id)
+	}
+	if audit("intent", "") != nil {
+		unavailable(w)
+		return
+	}
 	delivery := a.postWebhook(webhook, "test", "", payload)
 	_ = a.appendDelivery(delivery)
+	result := "failure"
+	if delivery.Success {
+		result = "success"
+	}
+	if audit(result, delivery.ID) != nil {
+		unavailable(w)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
 		"success": delivery.Success, "statusCode": delivery.StatusCode, "latencyMs": delivery.LatencyMS,
 	}})
@@ -248,7 +264,12 @@ func (a *App) yydsWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
 			rows = append(rows, delivery)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"pending": a.pendingCount(id), "deliveries": rows, "total": len(rows)}})
+	pending, e := a.pendingCount(id)
+	if e != nil {
+		unavailable(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"pending": pending, "deliveries": rows, "total": len(rows)}})
 }
 
 func (a *App) findWebhook(id string) (Webhook, bool) {
@@ -339,8 +360,24 @@ func (a *App) legacyWebhookTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload := map[string]any{"event": "test", "message": "这是来自邮局的测试回调", "time": time.Now().Format("2006-01-02 15:04:05")}
+	ctx := a.authenticate(r)
+	audit := func(result, id string) error {
+		return a.audit(ctx, a.clientIP(r), "webhook.delivery", "hook:"+hashOf(webhook.ID)[:16], result, "test", id)
+	}
+	if audit("intent", "") != nil {
+		unavailable(w)
+		return
+	}
 	delivery := a.postWebhook(webhook, "test", "", payload)
 	_ = a.appendDelivery(delivery)
+	result := "failure"
+	if delivery.Success {
+		result = "success"
+	}
+	if audit(result, delivery.ID) != nil {
+		unavailable(w)
+		return
+	}
 	status := any("发送失败")
 	if delivery.Success {
 		status = delivery.StatusCode

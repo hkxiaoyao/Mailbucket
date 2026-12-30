@@ -451,6 +451,10 @@ func (a *App) finishDelete(d registrations, addr string) error {
 }
 func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 	ctx := a.authenticate(r)
+	if _, err := a.loadDomainMeta(); err != nil {
+		unavailable(w)
+		return
+	}
 	var b map[string]any
 	_ = decodeJSONBody(r.Body, &b)
 	now := a.now().UTC()
@@ -505,7 +509,11 @@ func (a *App) v1CreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if d == "" {
-		active, _, _ := a.activeDomains()
+		active, _, err := a.activeDomains()
+		if err != nil {
+			unavailable(w)
+			return
+		}
 		active = filterDomains(active, ctx.item)
 		if len(active) == 0 {
 			v1Error(w, 400, "no domains", "no_domains")

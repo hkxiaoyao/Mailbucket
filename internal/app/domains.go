@@ -91,7 +91,65 @@ func (a *App) proofs() (proofs, error) {
 func (a *App) verified(d string) bool {
 	p, e := a.proofs()
 	v := p.Domains[d]
-	return e == nil && v.Value != "" && !a.now().After(v.Verified.Add(24*time.Hour+time.Minute))
+	return e == nil && v.Value != "" && !v.Verified.IsZero() && !a.now().After(v.Verified.Add(24*time.Hour+time.Minute))
+}
+
+// purgeDomain removes every trace of a deleted domain and its subdomains so
+// re-adding the domain cannot resurrect addresses, read state, or queued callbacks.
+func (a *App) purgeDomain(d string) error {
+	a.cycleMu.Lock()
+	defer a.cycleMu.Unlock()
+	a.accountMu.Lock()
+	led, e := a.ledger()
+	if e != nil {
+		a.accountMu.Unlock()
+		return e
+	}
+	removed := make([]string, 0)
+	for addr := range led.Addresses {
+		_, domain, _ := strings.Cut(addr, "@")
+		if within(domain, d) {
+			delete(led.Addresses, addr)
+			delete(led.Deleting, addr)
+			removed = append(removed, addr)
+		}
+	}
+	for addr := range led.Deleting {
+		_, domain, _ := strings.Cut(addr, "@")
+		if within(domain, d) {
+			delete(led.Deleting, addr)
+		}
+	}
+	if len(removed) > 0 {
+		if e = a.saveAddresses(led); e != nil {
+			a.accountMu.Unlock()
+			return e
+		}
+	}
+	a.accountMu.Unlock()
+	for _, addr := range removed {
+		a.mu.Lock()
+		delete(a.watched, addr)
+		a.mu.Unlock()
+		a.clearSeen(addr, "")
+	}
+	q, e := a.readQueue()
+	if e != nil {
+		return e
+	}
+	changed := false
+	for key, job := range q.Pending {
+		_, domain, _ := strings.Cut(job.Address, "@")
+		if within(domain, d) {
+			delete(q.Pending, key)
+			q.Confirmed[key] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return a.saveQueue(q)
 }
 func (a *App) invalidateDomain(d string, remove bool) error {
 	a.accountMu.Lock()

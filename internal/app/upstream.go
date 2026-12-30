@@ -41,10 +41,11 @@ func (a *App) upstream(method, path string, limit int64) ([]byte, error) {
 	return b, nil
 }
 func upstreamError(w http.ResponseWriter, err error) {
+	var timeout interface{ Timeout() bool }
 	switch {
 	case errors.Is(err, errMissing):
 		v1Error(w, 404, "message not found", "not_found")
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
 		v1Error(w, 504, "upstream timeout", "timeout")
 	default:
 		v1Error(w, 502, "invalid upstream response", "upstream_error")

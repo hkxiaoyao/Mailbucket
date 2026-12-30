@@ -3,13 +3,17 @@ package app
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
+
+const auditReadLimit = 64 << 20
 
 type statusWriter struct {
 	http.ResponseWriter
@@ -19,6 +23,9 @@ type statusWriter struct {
 func (w *statusWriter) WriteHeader(n int) { w.status = n; w.ResponseWriter.WriteHeader(n) }
 func auditAction(pattern string, b map[string]any) string {
 	switch pattern {
+	case "POST /v1/me/webhooks/{wid}/test", "POST /api/wh/{wid}/test":
+		// The handlers audit the real delivery outcome with its deliveryId.
+		return ""
 	case "POST /auth", "GET /auth":
 		return "login"
 	case "POST /logout":
@@ -107,15 +114,55 @@ func (a *App) audit(c authContext, src, action, target, result, reason, id strin
 func (a *App) auditEvents(w http.ResponseWriter, r *http.Request) {
 	a.auditMu.Lock()
 	defer a.auditMu.Unlock()
+	q := r.URL.Query()
+	parse := func(name string) (time.Time, bool) {
+		raw := q.Get(name)
+		if raw == "" {
+			return time.Time{}, true
+		}
+		t, e := time.Parse(time.RFC3339Nano, raw)
+		return t, e == nil
+	}
+	since, ok := parse("since")
+	if !ok {
+		problem(w, 400, "bad_request", "invalid since")
+		return
+	}
+	until, ok := parse("until")
+	if !ok {
+		problem(w, 400, "bad_request", "invalid until")
+		return
+	}
 	rows := []map[string]string{}
-	f, e := os.Open(a.path("audit_events.jsonl"))
+	f, e := os.OpenFile(a.path("audit_events.jsonl"), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if e == nil {
 		defer f.Close()
-		q := r.URL.Query()
-		scan := bufio.NewScanner(f)
+		st, e := f.Stat()
+		if e != nil || !st.Mode().IsRegular() {
+			unavailable(w)
+			return
+		}
+		var skipped int64
+		if st.Size() > auditReadLimit {
+			skipped = st.Size() - auditReadLimit
+			if _, e = f.Seek(skipped, io.SeekStart); e != nil {
+				unavailable(w)
+				return
+			}
+		}
+		scan := bufio.NewScanner(io.LimitReader(f, auditReadLimit))
+		if skipped > 0 {
+			// Drop the record cut by the bounded tail read.
+			scan.Scan()
+		}
 		for scan.Scan() {
 			var row map[string]string
 			if json.Unmarshal(scan.Bytes(), &row) != nil {
+				unavailable(w)
+				return
+			}
+			stamp, e := time.Parse(time.RFC3339Nano, row["timestamp"])
+			if e != nil {
 				unavailable(w)
 				return
 			}
@@ -125,7 +172,7 @@ func (a *App) auditEvents(w http.ResponseWriter, r *http.Request) {
 					match = false
 				}
 			}
-			if match && row["timestamp"] >= q.Get("since") && (q.Get("until") == "" || row["timestamp"] <= q.Get("until")) {
+			if match && (since.IsZero() || !stamp.Before(since)) && (until.IsZero() || !stamp.After(until)) {
 				rows = append(rows, row)
 				if len(rows) > 500 {
 					rows = rows[1:]

@@ -324,12 +324,28 @@ func deny(w http.ResponseWriter, n int) {
 }
 func (a *App) limited(w http.ResponseWriter, r *http.Request, bucket, actor string) bool {
 	if n := a.take(bucket, a.clientIP(r), actor); n > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(n))
-		a.requestAudit(r, "rate.reject", "failure", 429)
-		problem(w, 429, "rate_limited", "rate limit reached")
+		a.rejectLimited(w, r, n)
 		return true
 	}
 	return false
+}
+func (a *App) rejectLimited(w http.ResponseWriter, r *http.Request, n int) {
+	w.Header().Set("Retry-After", strconv.Itoa(n))
+	a.requestAudit(r, "rate.reject", "failure", 429)
+	problem(w, 429, "rate_limited", "rate limit reached")
+}
+
+// blocked reports whether the bucket is already exhausted for this source without
+// consuming quota, so credential checks cannot become a success/failure oracle.
+func (a *App) blocked(bucket, ip string) int {
+	a.limitMu.Lock()
+	defer a.limitMu.Unlock()
+	now := a.now()
+	v := a.windows[bucket+":ip:"+ip]
+	if now.Before(v.end) && v.count >= a.limits[bucket] {
+		return 1 + int(v.end.Sub(now)/time.Second)
+	}
+	return 0
 }
 func (a *App) route(pattern string, handler http.HandlerFunc) {
 	method, path, _ := strings.Cut(pattern, " ")
@@ -356,6 +372,14 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 		login := path == "/auth" && (method == "POST" || explicit)
 		if login && a.limited(w, r, "LOGIN", "") {
 			return
+		}
+		if explicit && !login {
+			// Explicit credentials must not bypass the login throttle: once the
+			// source is blocked, verify nothing and answer 429 for any credential.
+			if n := a.blocked("LOGIN", a.clientIP(r)); n > 0 {
+				a.rejectLimited(w, r, n)
+				return
+			}
 		}
 		c, e := a.identify(r)
 		if e != nil {
@@ -507,9 +531,13 @@ func checkAddress(w http.ResponseWriter, r *http.Request, obj map[string]any, c 
 		q.Set("address", addr)
 		r.URL.RawQuery = q.Encode()
 	}
-	if v, ok := obj["address"]; ok && target != "" && canonical(text(v)) != target {
-		deny(w, 400)
-		return false
+	for _, key := range []string{"address", "mailbox"} {
+		if v, ok := obj[key]; ok && target != "" {
+			if body := canonical(text(v)); body != "" && body != target {
+				deny(w, 400)
+				return false
+			}
+		}
 	}
 	return true
 }

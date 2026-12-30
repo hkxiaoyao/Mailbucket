@@ -3719,14 +3719,14 @@ const API_DOCS = [
       ['POST', '/v1/token', '临时 Token', '换发新 jti，旧令牌失效，权限和绝对到期时间不变', '仅 tmp Token'],
       ['GET', '/v1/inboxes/{id}', '邮箱详情', 'id 为创建返回的 id（兼容 hex 与 address）', 'Key 或 Bearer'],
       ['GET', '/v1/accounts/{id}', '邮箱详情(废弃别名)', '同 /v1/inboxes/{id}', 'Key 或 Bearer'],
-      ['DELETE', '/v1/accounts/{id}', '停用邮箱', '删除收件箱，返回 204', '仅 tmp Token'],
+      ['DELETE', '/v1/accounts/{id}', '停用邮箱', '删除收件箱，返回 204', 'Key 或 tmp Token(delete_account)'],
       ['GET', '/v1/inboxes/{id}/messages', '收件箱列表', '按邮箱 ID 查询', 'Key 或 Bearer'],
       ['GET', '/v1/messages', '邮件列表', 'address 必填；支持 limit/offset/seen/since/q/after_id+nextCursor', 'Key 或 Bearer'],
-      ['GET', '/v1/messages/next', '等待下一封', '轮询新邮件，自动标已读，含 verificationCode；wait 0-30s', 'Key 或 Bearer'],
+      ['GET', '/v1/messages/next', '等待下一封', '轮询新邮件，自动标已读，含 verificationCode；wait 0-30s。tmp Token 需 seen', 'Key 或 Bearer'],
       ['GET', '/v1/messages/{id}', '邮件详情', '读取完整邮件（含验证码）', 'Key 或 Bearer'],
-      ['PATCH', '/v1/messages/{id}', '标记已读/未读', '{"seen":true} 或空=已读，{"seen":false}=未读', 'Key 或 Bearer'],
-      ['DELETE', '/v1/messages/{id}', '删除邮件', '删除单封邮件，返回 204', 'Key 或 Bearer'],
-      ['POST', '/v1/messages/mark-read', '全部已读', '按 address 标记当前邮箱全部已读', 'Key 或 Bearer'],
+      ['PATCH', '/v1/messages/{id}', '标记已读/未读', '{"seen":true} 或空=已读，{"seen":false}=未读。tmp Token 需 seen', 'Key 或 Bearer'],
+      ['DELETE', '/v1/messages/{id}', '删除邮件', '删除单封邮件，返回 204。tmp Token 需 delete_message', 'Key 或 Bearer'],
+      ['POST', '/v1/messages/mark-read', '全部已读', '按 address 标记当前邮箱全部已读。tmp Token 需 seen', 'Key 或 Bearer'],
       ['GET', '/v1/sources/{id}', '邮件原文', '获取 RFC822 原文', 'Key 或 Bearer']
     ]
   },
@@ -3949,7 +3949,7 @@ async function historyRescan() {
 async function historyCleanTest() {
   try {
     const p = await sessionFetch('/api/history/cleanup/preview', { method: 'POST', headers: {} });
-    if (p.status === 401) {
+    if (p.status === 403) {
       toast('仅主密码可清理测试记录', 'err');
       return;
     }

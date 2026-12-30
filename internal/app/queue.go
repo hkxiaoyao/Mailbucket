@@ -41,15 +41,18 @@ func (a *App) readQueue() (queueState, error) {
 	}
 	return q, nil
 }
-func (a *App) pendingCount(id string) int {
-	q, _ := a.readQueue()
+func (a *App) pendingCount(id string) (int, error) {
+	q, e := a.readQueue()
+	if e != nil {
+		return 0, e
+	}
 	n := 0
 	for _, t := range q.Pending {
 		if t.Hook == id {
 			n++
 		}
 	}
-	return n
+	return n, nil
 }
 func (a *App) saveQueue(q queueState) error {
 	if e := a.fault("queue.write"); e != nil {

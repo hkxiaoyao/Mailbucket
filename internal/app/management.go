@@ -362,6 +362,10 @@ func (a *App) apiDomainDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "域名不在列表中: " + domain})
 		return
 	}
+	if a.purgeDomain(domain) != nil {
+		unavailable(w)
+		return
+	}
 	if a.invalidateDomain(domain, true) != nil {
 		unavailable(w)
 		return
@@ -402,9 +406,17 @@ func (a *App) auditOverview(w http.ResponseWriter, r *http.Request) {
 	if !a.requireMaster(w, r, false) {
 		return
 	}
-	meta, _ := a.loadDomainMeta()
+	meta, err := a.loadDomainMeta()
+	if err != nil {
+		unavailable(w)
+		return
+	}
 	stats := a.statsSnapshot()
-	keys := a.loadKeys()
+	keys, err := a.readKeys()
+	if err != nil {
+		unavailable(w)
+		return
+	}
 	usage := a.loadUsage()
 	keyRows := make([]map[string]any, 0, len(keys))
 	for _, key := range keys {

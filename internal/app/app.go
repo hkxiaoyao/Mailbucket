@@ -397,12 +397,17 @@ func (a *App) masterKey() string {
 	return ""
 }
 
-func (a *App) loadKeys() []Key {
+func (a *App) readKeys() ([]Key, error) {
 	var doc keysDocument
 	if err := readJSON(a.cfg.KeysFile, &doc); err != nil {
-		return nil
+		return nil, err
 	}
-	return doc.Keys
+	return doc.Keys, nil
+}
+
+func (a *App) loadKeys() []Key {
+	keys, _ := a.readKeys()
+	return keys
 }
 
 func (a *App) loadDomainMeta() (map[string]any, error) {
@@ -525,14 +530,15 @@ func (a *App) apiDomains(w http.ResponseWriter, r *http.Request) {
 func (a *App) v1Domains(w http.ResponseWriter, _ *http.Request) {
 	active, health, err := a.activeDomains()
 	if err != nil {
-		active = []string{}
+		unavailable(w)
+		return
 	}
 	rows := make([]map[string]any, 0, len(active))
 	for _, domain := range active {
-		valid := boolAny(health[domain]["mx_ok"])
+		mx := boolAny(health[domain]["mx_ok"])
 		rows = append(rows, map[string]any{
 			"id": domain, "domain": domain, "isPublic": true,
-			"isVerified": valid, "isMxValid": valid, "isCnameValid": false,
+			"isVerified": a.verified(domain), "isMxValid": mx, "isCnameValid": false,
 			"sourceType": "inbucket",
 		})
 	}

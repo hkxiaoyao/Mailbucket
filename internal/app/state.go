@@ -221,7 +221,7 @@ func (a *App) adminStateOK(path string) bool {
 	case strings.HasPrefix(path, "/api/domains"):
 		names = append(names, "domains.json", "domain_verification.json", "domain_health.json")
 	case strings.Contains(path, "/wh") || strings.Contains(path, "/webhooks"):
-		names = append(names, "webhooks.json", "webhook_deliveries.json")
+		names = append(names, "webhooks.json", "webhook_deliveries.json", "webhook_state.json")
 	}
 	files := a.files()
 	for _, n := range names {

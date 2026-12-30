@@ -96,42 +96,55 @@ func offline(op, data, backup string, fault func(string) error) (err error) {
 		}()
 	}
 	if op != "restore" {
-		files, e = a.collect()
-		if e != nil {
-			return e
+		resumed := false
+		if op == "migrate" {
+			if _, statErr := os.Lstat(backup); statErr == nil {
+				snapshot, verifyErr := verifySnapshot(backup)
+				if verifyErr != nil {
+					return verifyErr
+				}
+				if _, statErr = os.Lstat(a.path(".commit")); statErr == nil {
+					// A crash may have left mixed pre- and post-migration files; collect
+					// would reject them, so resume from the paired snapshot first.
+					var marker map[string]string
+					if readJSON(a.path(".commit"), &marker) != nil || marker["snapshot"] != snapshotID(backup) || marker["operation"] != "migrate" {
+						return errors.New("incomplete commit: restore paired snapshot")
+					}
+					files = snapshot
+					resumed = true
+				} else if !os.IsNotExist(statErr) {
+					return statErr
+				}
+			} else if !os.IsNotExist(statErr) {
+				return statErr
+			}
 		}
-		if e = a.fault("validate"); e != nil {
-			return e
-		}
-		if e = a.fault("backup"); e != nil {
-			return e
-		}
-		if _, e = os.Lstat(backup); os.IsNotExist(e) {
-			if e = writeSnapshot(backup, files); e != nil {
+		if !resumed {
+			files, e = a.collect()
+			if e != nil {
 				return e
 			}
-		} else {
-			if op != "migrate" {
-				return errors.New("backup exists: choose a fresh directory")
+			if e = a.fault("validate"); e != nil {
+				return e
 			}
-			snapshot, verifyErr := verifySnapshot(backup)
-			if verifyErr != nil {
-				return verifyErr
+			if e = a.fault("backup"); e != nil {
+				return e
 			}
-			// Resume only the transaction bound to this exact snapshot.
-			var marker map[string]string
-			if _, e = os.Lstat(a.path(".commit")); e == nil {
-				if readJSON(a.path(".commit"), &marker) != nil || marker["snapshot"] != snapshotID(backup) || marker["operation"] != "migrate" {
-					return errors.New("incomplete commit: restore paired snapshot")
+			if _, e = os.Lstat(backup); os.IsNotExist(e) {
+				if e = writeSnapshot(backup, files); e != nil {
+					return e
 				}
-				files = snapshot
 			} else {
+				if op != "migrate" {
+					return errors.New("backup exists: choose a fresh directory")
+				}
+				snapshot, verifyErr := verifySnapshot(backup)
+				if verifyErr != nil {
+					return verifyErr
+				}
 				var state historyState
-				if readJSON(a.cfg.HistoryStateFile, &state) == nil && state.LegacySendMigrated {
-					raw, _ := readFile(a.cfg.KeysFile)
-					if !strings.Contains(string(raw), `"value"`) {
-						return nil
-					}
+				if readJSON(a.cfg.HistoryStateFile, &state) == nil && state.LegacySendMigrated && !legacyKeyValuePresent(a.cfg.KeysFile) {
+					return nil
 				}
 				for n, f := range a.files() {
 					if _, e = os.Lstat(f.path); os.IsNotExist(e) {
@@ -199,6 +212,28 @@ func offline(op, data, backup string, fault func(string) error) (err error) {
 	}
 	return syncDir(data)
 }
+
+// legacyKeyValuePresent reports whether keys.json still carries plaintext values
+// that migration must hash. Parsing avoids matching the word inside other fields.
+func legacyKeyValuePresent(path string) bool {
+	raw, e := readFile(path)
+	if e != nil {
+		return false
+	}
+	var doc struct {
+		Keys []map[string]json.RawMessage `json:"keys"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	for _, k := range doc.Keys {
+		if _, ok := k["value"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func syncDir(dir string) error {
 	d, e := os.Open(dir)
 	if e != nil {

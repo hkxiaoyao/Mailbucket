@@ -45,7 +45,7 @@ services:
       - -ui-file
       - /app/prod/new_index.html
       - -mail-data
-      - /app/data/inbucket/mail
+      - /app/data/inbucket-full/mail
       - -inbucket-url
       - ${INBUCKET_URL:?internal Inbucket URL required}
     volumes:
