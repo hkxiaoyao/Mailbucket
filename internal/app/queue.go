@@ -86,6 +86,8 @@ func (a *App) enqueue(q queueState, hooks []Webhook, addr string) error {
 				}
 			}
 			detail := a.messageDetail(addr, m)
+			fromObj, _ := detail["from"].(map[string]any)
+			a.publishMessageEvent(addr, mid, text(detail["subject"]), text(fromObj["address"]), text(detail["verificationCode"]))
 			id := randomHex(16)
 			payload := map[string]any{"event": received, "deliveryId": id, "timestamp": a.now().UTC(), "source": "local", "messageId": mid, "mailbox": addr, "date": m["date"], "text": truncateRunes(text(detail["text"]), 4000)}
 			for _, k := range []string{"from", "to", "subject", "size", "hasAttachments", "verificationCode"} {

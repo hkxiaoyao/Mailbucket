@@ -2506,7 +2506,7 @@ button {
         <div class="settings-row">
           <div class="settings-label">
             自动刷新
-            <small>页面可见时每 15 秒刷新收件箱</small>
+            <small>通过 SSE 实时推送新邮件，断线自动重连（保留手动刷新兜底）</small>
           </div>
           <label class="switch">
             <input id="optAutoRefresh" type="checkbox" checked onchange="toggleAutoRefresh()">
@@ -2600,7 +2600,7 @@ button {
 
 <script>
 const K = 'mail198_apikey', M = 'mail198_prefix', MA = 'mail198_mailbox_address', R = 'mail198_read', H = 'mail198_history', T = 'mail198_theme', V = 'mail198_view';
-let DOMAINS = [], MAILS = [], FILTER = 'all', SEL = new Set(), DETAIL_ID = null, reqSeq = 0, refreshBusy = false, autoTimer = null, IS_MASTER = false, apiCacheAt = 0, AUDIT_QUERY = '', SENDING = [], domainsTimer = null, CF_ACCOUNTS = [], CF_ZONES = [];
+let DOMAINS = [], MAILS = [], FILTER = 'all', SEL = new Set(), DETAIL_ID = null, reqSeq = 0, refreshBusy = false, autoTimer = null, IS_MASTER = false, apiCacheAt = 0, AUDIT_QUERY = '', SENDING = [], domainsTimer = null, CF_ACCOUNTS = [], CF_ZONES = [], sseSource = null, sseReconnectTimer = null;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2616,6 +2616,7 @@ function setMailboxAddress(x) {
   $('mailDetail').innerHTML = '';
   localStorage.setItem(MA, x);
   renderMail();
+  connectSSE();
 }
 let csrf = '', epoch = 0;
 for (const store of [localStorage,sessionStorage]) {
@@ -2888,6 +2889,7 @@ function clearSession() {
   localStorage.removeItem(K);
   localStorage.removeItem(MA);
   if (autoTimer) clearInterval(autoTimer);
+  disconnectSSE();
   DOMAINS = [];
   MAILS = [];
   SEL.clear();
@@ -4491,6 +4493,7 @@ const API_DOCS = [
       ['GET', '/v1/inboxes/{id}/messages', '收件箱列表', '按邮箱 ID 查询', 'Key 或 Bearer'],
       ['GET', '/v1/messages', '邮件列表', 'address 必填；支持 limit/offset/seen/since/q/after_id+nextCursor', 'Key 或 Bearer'],
       ['GET', '/v1/messages/next', '等待下一封', '轮询新邮件，自动标已读，含 verificationCode；wait 0-30s。tmp Token 需 seen', 'Key 或 Bearer'],
+      ['GET', '/v1/events', 'SSE 实时推送', 'Server-Sent Events 推送 message.received（支持 Last-Event-ID 补发与 25s 心跳）', 'Key 或 Bearer'],
       ['GET', '/v1/messages/{id}', '邮件详情', '读取完整邮件（含验证码）', 'Key 或 Bearer'],
       ['PATCH', '/v1/messages/{id}', '标记已读/未读', '{"seen":true} 或空=已读，{"seen":false}=未读。tmp Token 需 seen', 'Key 或 Bearer'],
       ['DELETE', '/v1/messages/{id}', '删除邮件', '删除单封邮件，返回 204。tmp Token 需 delete_message', 'Key 或 Bearer'],
@@ -5004,11 +5007,58 @@ function setTheme(t) {
   applyTheme(t);
 }
 
+function disconnectSSE() {
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+}
+
+function connectSSE() {
+  disconnectSSE();
+  if (typeof EventSource === 'undefined') return;
+  if (!$('optAutoRefresh')?.checked) return;
+  const addr = getMailbox();
+  if (!addr) return;
+  const generation = epoch;
+  const url = '/v1/events?address=' + encodeURIComponent(addr);
+  try {
+    const es = new EventSource(url, { withCredentials: true });
+    sseSource = es;
+    es.addEventListener('message.received', e => {
+      if (generation !== epoch || getMailbox() !== addr) return;
+      try {
+        const ev = JSON.parse(e.data || '{}');
+        if (ev.code) toast('收到新邮件 · 验证码：' + ev.code, 'ok');
+      } catch {}
+      refresh(true);
+    });
+    es.onerror = () => {
+      if (generation !== epoch || sseSource !== es) return;
+      if (es.readyState === 2) {
+        disconnectSSE();
+        sseReconnectTimer = setTimeout(() => {
+          if (generation === epoch) connectSSE();
+        }, 5000);
+      }
+    };
+  } catch {}
+}
+
 function toggleAutoRefresh() {
-  if (autoTimer) clearInterval(autoTimer);
-  autoTimer = $('optAutoRefresh').checked ? setInterval(() => {
-    if (!document.hidden && getMailbox()) refresh();
-  }, 15000) : null;
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+  }
+  if ($('optAutoRefresh')?.checked) {
+    connectSSE();
+  } else {
+    disconnectSSE();
+  }
 }
 
 function renderStats() {

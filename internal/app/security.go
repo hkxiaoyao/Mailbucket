@@ -483,7 +483,7 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 		if create && a.limited(w, r, "CREATE", c.actor()) {
 			return
 		}
-		if (method == "GET" && (strings.HasPrefix(path, "/v1/messages") || strings.HasPrefix(path, "/v1/accounts") || strings.HasPrefix(path, "/v1/inboxes") || strings.HasPrefix(path, "/v1/sources") || strings.HasPrefix(path, "/api/audit/mailbox")) || path == "/v1/messages/mark-read") && a.limited(w, r, "READ", c.actor()) {
+		if (method == "GET" && (strings.HasPrefix(path, "/v1/messages") || strings.HasPrefix(path, "/v1/events") || strings.HasPrefix(path, "/v1/accounts") || strings.HasPrefix(path, "/v1/inboxes") || strings.HasPrefix(path, "/v1/sources") || strings.HasPrefix(path, "/api/audit/mailbox")) || path == "/v1/messages/mark-read") && a.limited(w, r, "READ", c.actor()) {
 			return
 		}
 		if strings.HasPrefix(path, "/api/keys") || strings.HasPrefix(path, "/api/domains") || strings.HasPrefix(path, "/api/cloudflare") || strings.HasPrefix(path, "/api/wh") && path != "/api/wh/watch" || strings.HasPrefix(path, "/v1/me/webhooks") {

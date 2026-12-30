@@ -155,6 +155,12 @@ func (a *App) startJobs() {
 					break
 				}
 			}
+			if a.sseSubscriberCount() > 0 {
+				a.pollSSEMailboxes()
+				if interval > 2*time.Second {
+					interval = 2 * time.Second
+				}
+			}
 			select {
 			case <-time.After(interval):
 			case <-a.stopCh:

@@ -252,6 +252,8 @@ type App struct {
 	domainObserved map[string]struct{}
 	rrCounter      uint64
 
+	sse *sseHub
+
 	sendMu     sync.RWMutex
 	rawSender  func(mx, from string, to []string, raw []byte) error
 	dkimSigner func(raw []byte, domain string) ([]byte, error)
@@ -283,6 +285,7 @@ func New(cfg Config) (*App, error) {
 		cfClient:       &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect},
 		domainStats:    make(map[string]DomainStats),
 		domainObserved: make(map[string]struct{}),
+		sse:            newSSEHub(),
 		stopCh:         make(chan struct{}),
 	}
 	a.rawSender = smtpRawSender
@@ -390,6 +393,7 @@ func (a *App) routes() {
 	a.route("GET /v1/accounts/{aid}", a.v1AccountDetail)
 	a.route("DELETE /v1/accounts/{aid}", a.v1AccountDelete)
 	a.route("GET /v1/messages/next", a.v1MessageNext)
+	a.route("GET /v1/events", a.v1Events)
 	a.route("POST /v1/messages/mark-read", a.v1MarkRead)
 	a.route("GET /v1/messages", a.v1Messages)
 	a.route("GET /v1/messages/{mid}", a.v1MessageDetail)
