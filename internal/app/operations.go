@@ -212,8 +212,16 @@ func (a *App) SetMXLookupForTest(fn func(string) ([]string, error)) {
 	a.mxLookup = fn
 }
 
+func wildcardProbeDomain(domain string) string {
+	if base, ok := strings.CutPrefix(domain, "*."); ok && base != "" {
+		return "mb-wild-probe." + base
+	}
+	return domain
+}
+
 func netMXLookup(domain string) ([]string, error) {
-	rows, err := net.LookupMX(domain)
+	query := wildcardProbeDomain(domain)
+	rows, err := net.LookupMX(query)
 	if err == nil && len(rows) > 0 {
 		out := make([]string, 0, len(rows))
 		for _, row := range rows {
@@ -222,7 +230,7 @@ func netMXLookup(domain string) ([]string, error) {
 		sort.Strings(out)
 		return out, nil
 	}
-	// Go 标准库对通配查询（"*.domain"）常失败；回退系统 dig（与旧 Python 行为一致）
+	// 如存在系统 dig，则保留回退能力
 	out, digErr := digMXLookup(domain)
 	if digErr == nil && len(out) > 0 {
 		return out, nil
