@@ -424,3 +424,59 @@ func (a *App) testCloudflareAccount(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 }
+
+func (a *App) listCloudflareZones(w http.ResponseWriter, r *http.Request) {
+	if !a.requireMaster(w, r, false) {
+		return
+	}
+	accountID := strings.TrimSpace(r.URL.Query().Get("account_id"))
+	accounts, err := a.resolveCloudflareAccounts(accountID)
+	if err != nil {
+		if accountID != "" {
+			problem(w, http.StatusBadRequest, "bad_cloudflare_account", err.Error())
+		} else {
+			unavailable(w)
+		}
+		return
+	}
+	meta, err := a.loadDomainMeta()
+	if err != nil {
+		unavailable(w)
+		return
+	}
+	addedSet := stringSet(stringSlice(meta["domains"]))
+	rows := make([]map[string]any, 0)
+	errs := make([]map[string]any, 0)
+	for _, acc := range accounts {
+		zones, fetchErr := a.fetchAccountZones(r.Context(), acc)
+		if fetchErr != nil {
+			errs = append(errs, map[string]any{
+				"account_id":   acc.ID,
+				"account_name": acc.Name,
+				"error":        sanitizeCFError(fetchErr, acc.Token),
+			})
+			continue
+		}
+		for _, z := range zones {
+			name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(z.Name)), ".")
+			if name == "" {
+				continue
+			}
+			rows = append(rows, map[string]any{
+				"id":           z.ID,
+				"name":         name,
+				"status":       z.Status,
+				"account_id":   acc.ID,
+				"account_name": acc.Name,
+				"added":        hasString(addedSet, name),
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"data": map[string]any{
+			"zones":  rows,
+			"errors": errs,
+		},
+	})
+}

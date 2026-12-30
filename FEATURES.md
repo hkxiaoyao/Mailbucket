@@ -330,6 +330,7 @@ POST   /api/cloudflare/accounts
 PUT    /api/cloudflare/accounts/{id}
 DELETE /api/cloudflare/accounts/{id}
 POST   /api/cloudflare/accounts/{id}/test
+GET    /api/cloudflare/zones
 GET    /v1/domains
 ```
 
@@ -340,9 +341,11 @@ GET    /v1/domains
 - 新域名加入 `domains` 与 `enabled`（不自动开启 `sending`，仍需完成 TXT 所有权验证与 MX 健康检测后进入可用列表）；重复添加幂等，已停用域名会自动重新启用；
 - 响应返回 `added`、`existing`、`invalid`、`domains`、手动配置所需的 `dns_records`、逐域名的 `cloudflare_dns` 同步状态（`created` / `exists` / `conflict` / `ambiguous_zone` / `zone_not_found` / `skipped_no_token` / `skipped_mail_host` / `error`，含命中的 `account_id`/`account_name`）以及 `restart_required: false`；全部输入无效时返回 `400` 并携带 `invalid` 列表。
 
-`/api/cloudflare/accounts`（仅主密码 / 管理员会话，持久化至 `data/cloudflare.json`，权限 `0600`，Token 只写不回显）：
+`/api/cloudflare/accounts` 与 `/api/cloudflare/zones`（仅主密码 / 管理员会话，持久化至 `data/cloudflare.json`，权限 `0600`，Token 只写不回显）：
 
 - 支持多个 Cloudflare API Token 增删改查、启停、绑定域名范围与连通性测试（`POST /api/cloudflare/accounts/{id}/test`）；
+- `GET /api/cloudflare/zones` 支持分页拉取所有已启用（或指定 `?account_id=`）CF 账号下的 Zone 列表并标记是否已接入，前端支持勾选与单行/批量子域前缀（如将 `123.123.com` 拼为 `123.123.123.com` 导入，不改动根域 MX）；
+- `POST /api/domains/{domain}/challenge` 支持可选 `{"cloudflare_sync": true, "cloudflare_account_id": "..."}` 自动在 Cloudflare 创建或更新 `_mailbucket.<domain>` TXT 记录（仍需通过 `POST /api/domains/{domain}/verify` 走真实 DNS 核验，不绕过所有权验证）；
 - 若同时配置了 `CLOUDFLARE_API_TOKEN` 环境变量，将作为只读兜底账号（`id: "env"`）共同参与列表显示与自动匹配。
 
 ## 10. DKIM

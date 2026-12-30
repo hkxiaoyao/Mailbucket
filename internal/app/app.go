@@ -316,6 +316,7 @@ func (a *App) routes() {
 	a.route("PUT /api/cloudflare/accounts/{id}", a.updateCloudflareAccount)
 	a.route("DELETE /api/cloudflare/accounts/{id}", a.deleteCloudflareAccount)
 	a.route("POST /api/cloudflare/accounts/{id}/test", a.testCloudflareAccount)
+	a.route("GET /api/cloudflare/zones", a.listCloudflareZones)
 	a.route("GET /api/keys", a.listKeys)
 	a.route("POST /api/keys", a.createKey)
 	a.route("PUT /api/keys/{kid}", a.updateKey)

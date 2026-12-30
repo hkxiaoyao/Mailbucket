@@ -1214,6 +1214,47 @@ button {
   word-break: break-all;
 }
 
+.cf-picker {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel2);
+  display: grid;
+  gap: 10px;
+}
+
+.cf-picker-list {
+  max-height: 260px;
+  overflow-y: auto;
+  display: grid;
+  gap: 6px;
+}
+
+.cf-zone-row {
+  display: grid;
+  grid-template-columns: 20px minmax(140px, 1fr) minmax(130px, 180px) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 10px;
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  background: var(--input);
+  min-width: 0;
+}
+
+.cf-zone-prefix {
+  height: 30px;
+  padding: 0 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+@media (max-width: 768px) {
+  .cf-zone-row {
+    grid-template-columns: 20px minmax(0, 1fr);
+  }
+}
+
 /* === API Keys & Webhooks === */
 .key-row, .webhook-row {
   display: grid;
@@ -2248,8 +2289,10 @@ button {
             <select class="select" id="domainCfAccount" style="width:auto;min-width:170px;max-width:240px">
               <option value="">CF 账号：自动匹配</option>
             </select>
+            <button class="btn btn-secondary" id="cfPullBtn" onclick="pullCFZones()">从 CF 拉取</button>
             <button class="btn btn-primary" id="domainAddBtn" onclick="addDomains()">添加域名</button>
           </div>
+          <div id="cfZonePicker"></div>
           <div id="domainAddResult"></div>
         </div>
         <div class="domain-grid" id="domainGrid"></div>
@@ -2557,7 +2600,7 @@ button {
 
 <script>
 const K = 'mail198_apikey', M = 'mail198_prefix', MA = 'mail198_mailbox_address', R = 'mail198_read', H = 'mail198_history', T = 'mail198_theme', V = 'mail198_view';
-let DOMAINS = [], MAILS = [], FILTER = 'all', SEL = new Set(), DETAIL_ID = null, reqSeq = 0, refreshBusy = false, autoTimer = null, IS_MASTER = false, apiCacheAt = 0, AUDIT_QUERY = '', SENDING = [], domainsTimer = null, CF_ACCOUNTS = [];
+let DOMAINS = [], MAILS = [], FILTER = 'all', SEL = new Set(), DETAIL_ID = null, reqSeq = 0, refreshBusy = false, autoTimer = null, IS_MASTER = false, apiCacheAt = 0, AUDIT_QUERY = '', SENDING = [], domainsTimer = null, CF_ACCOUNTS = [], CF_ZONES = [];
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -2832,10 +2875,11 @@ function clearSession() {
   stopDomainsAuto();
   _recentCache = [];
   for (const key of Object.keys(COPY_CACHE)) delete COPY_CACHE[key];
-  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','cfAccList','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
+  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','cfAccList','cfZonePicker','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
     if ($(id)) $(id).innerHTML = '';
   }
   CF_ACCOUNTS = [];
+  CF_ZONES = [];
   if ($('domainCfAccount')) $('domainCfAccount').innerHTML = '<option value="">CF 账号：自动匹配</option>';
   for (const field of document.querySelectorAll('#mainApp input:not([type=checkbox]), #mainApp textarea')) field.value = '';
   $('addrText').textContent = '';
@@ -3321,6 +3365,202 @@ async function domainTXT(domain, action) {
   renderDomains();
 }
 
+async function domainCFTXT(domain) {
+  if (!await confirmUI({
+    title: '自动写入 Cloudflare TXT · ' + domain,
+    message: '将生成新的 TXT 验证值并自动写入 Cloudflare（_mailbucket.' + domain + '），旧验证与旧令牌会失效。写入后需点「验证 TXT」完成 DNS 核验。',
+    icon: '☁',
+    confirmText: '自动写入 TXT',
+    danger: false
+  })) return;
+  try {
+    const payload = { cloudflare_sync: true };
+    const cfAcc = $('domainCfAccount')?.value || '';
+    if (cfAcc) payload.cloudflare_account_id = cfAcc;
+    const r = await sessionFetch('/api/domains/' + encodeURIComponent(domain) + '/challenge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || ('写入失败 ' + r.status));
+    const data = d.data || {};
+    const cf = data.cloudflare_txt || {};
+    const okStatus = cf.status === 'created' || cf.status === 'updated' || cf.status === 'exists';
+    const where = [cf.account_name, cf.zone_name].filter(Boolean).join(' · ');
+    const stText = cf.status === 'created' ? 'CF TXT 已自动写入'
+      : cf.status === 'updated' ? 'CF TXT 已自动更新'
+      : cf.status === 'exists' ? 'CF TXT 已存在'
+      : cf.status === 'skipped_no_token' ? '未配置 CF 账号，请手动添加 TXT'
+      : cf.status === 'ambiguous_zone' ? (cf.error || '多个 CF 账号存在同名 Zone，请先在上方下拉指定账号')
+      : cf.status === 'zone_not_found' ? '未找到所属 CF Zone，请手动添加 TXT'
+      : ('CF TXT 写入失败' + (cf.error ? '：' + cf.error : ''));
+    const box = $('domainAddResult');
+    if (box) {
+      box.innerHTML = `
+        <div class="domain-add-result">
+          <div class="domain-res-head">
+            <span>TXT 所有权验证 · ${esc(domain)}</span>
+            <button class="btn btn-ghost btn-sm" onclick="$('domainAddResult').innerHTML=''">清除</button>
+          </div>
+          <div class="domain-res-row">
+            <div class="domain-res-top">
+              <span class="domain-res-name">${esc(data.name || ('_mailbucket.' + domain))}</span>
+              <span class="domain-res-tag ${okStatus ? 'ok' : 'warn'}">${esc(stText + (where ? ' (' + where + ')' : ''))}</span>
+              <button class="btn btn-primary btn-sm" onclick="domainTXT('${esc(domain)}','verify')">立即验证 TXT</button>
+            </div>
+            <div class="domain-res-dns">记录名：${esc(data.name || '')}<br>记录值：${esc(data.value || '')}${okStatus ? '<br>提示：DNS 生效通常需数秒，若验证未通过可稍等片刻再点「立即验证 TXT」。' : ''}</div>
+          </div>
+        </div>
+      `;
+    }
+    toast(okStatus ? 'TXT 已写入 Cloudflare，请点击「验证 TXT」完成核验' : stText, okStatus ? 'ok' : 'warn');
+  } catch (e) {
+    toast(e.message || 'CF 写 TXT 失败', 'err');
+  }
+  await loadDomains(true);
+  renderDomains();
+}
+
+function cfZoneFinalName(zoneName, rowPrefix, batchPrefix) {
+  const clean = s => String(s || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const p = clean(rowPrefix) || clean(batchPrefix);
+  return p ? (p + '.' + zoneName) : zoneName;
+}
+
+async function pullCFZones() {
+  const btn = $('cfPullBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '拉取中…'; }
+  try {
+    const acc = $('domainCfAccount')?.value || '';
+    const url = '/api/cloudflare/zones' + (acc ? '?account_id=' + encodeURIComponent(acc) : '');
+    const r = await sessionFetch(url, { headers: {} });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || ('拉取失败 ' + r.status));
+    const zones = d.data?.zones || [];
+    const errs = d.data?.errors || [];
+    CF_ZONES = zones.map((z, idx) => ({ ...z, _key: idx + ':' + z.account_id + ':' + z.id, _checked: !z.added, _prefix: '' }));
+    renderCFZonePicker(errs);
+    if (!zones.length) {
+      toast(errs.length ? '拉取失败：' + errs[0].error : '未拉取到任何 Cloudflare Zone，请先在「设置」添加 CF 账号', 'warn');
+    } else {
+      toast('已从 Cloudflare 拉取 ' + zones.length + ' 个 Zone', 'ok');
+    }
+  } catch (e) {
+    toast(e.message || '拉取失败', 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '从 CF 拉取'; }
+  }
+}
+
+function renderCFZonePicker(errs = []) {
+  const box = $('cfZonePicker');
+  if (!box) return;
+  if (!CF_ZONES.length && !errs.length) {
+    box.innerHTML = '';
+    return;
+  }
+  const errHtml = errs.length
+    ? `<div class="domain-res-dns" style="color:var(--red)">部分账号拉取失败：${errs.map(e => esc(e.account_name + ': ' + e.error)).join('；')}</div>`
+    : '';
+  box.innerHTML = `
+    <div class="cf-picker">
+      <div class="domain-res-head">
+        <span>Cloudflare 域名列表（共 ${CF_ZONES.length} 个 Zone · 填子域前缀可接入如 123.123.123.com 且不动根域 MX）</span>
+        <button class="btn btn-ghost btn-sm" onclick="CF_ZONES=[];$('cfZonePicker').innerHTML=''">关闭</button>
+      </div>
+      ${errHtml}
+      <div class="toolbar">
+        <input class="input grow" id="cfZoneSearch" placeholder="搜索 Zone 或 CF 账号" oninput="renderCFZoneRows()">
+        <input class="input" id="cfZoneBatchPrefix" style="width:210px" placeholder="批量子域前缀（可选，如 123）" oninput="renderCFZoneRows()">
+        <button class="btn btn-ghost btn-sm" onclick="selectCFZones('new')">全选未接入</button>
+        <button class="btn btn-ghost btn-sm" onclick="selectCFZones('none')">清空</button>
+      </div>
+      <div class="cf-picker-list" id="cfZoneList"></div>
+      <div class="toolbar" style="justify-content:flex-end">
+        <button class="btn btn-secondary btn-sm" onclick="applyCFZones(false)">填入输入框</button>
+        <button class="btn btn-primary btn-sm" onclick="applyCFZones(true)">立即导入选中</button>
+      </div>
+    </div>
+  `;
+  renderCFZoneRows();
+}
+
+function renderCFZoneRows() {
+  const list = $('cfZoneList');
+  if (!list) return;
+  const q = ($('cfZoneSearch')?.value || '').trim().toLowerCase();
+  const batchPrefix = ($('cfZoneBatchPrefix')?.value || '').trim();
+  const filtered = CF_ZONES.filter(z => !q || z.name.includes(q) || (z.account_name || '').toLowerCase().includes(q));
+  list.innerHTML = filtered.length ? filtered.map((z, i) => {
+    const preview = cfZoneFinalName(z.name, z._prefix, batchPrefix);
+    return `
+      <div class="cf-zone-row">
+        <input type="checkbox" class="mail-check" id="cfzChk_${i}" ${z._checked ? 'checked' : ''} onchange="toggleCFZonePick('${esc(z._key)}',this.checked)">
+        <div style="min-width:0">
+          <div class="domain-res-name" id="cfzPre_${i}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(preview)}</div>
+          <div class="domain-res-dns">${esc(z.account_name || '')} · Zone: ${esc(z.name)}</div>
+        </div>
+        <input class="input cf-zone-prefix" placeholder="单行子域前缀（如 123）" value="${esc(z._prefix)}" oninput="setCFZonePrefix('${esc(z._key)}',this.value,${i})">
+        <span class="domain-res-tag ${z.added ? 'warn' : 'ok'}">${z.added ? '根域已接入' : '未接入'}</span>
+      </div>
+    `;
+  }).join('') : '<div class="empty" style="padding:14px"><div>无匹配的 Zone</div></div>';
+}
+
+function toggleCFZonePick(key, checked) {
+  const z = CF_ZONES.find(x => x._key === key);
+  if (z) z._checked = !!checked;
+}
+
+function setCFZonePrefix(key, val, rowIdx) {
+  const z = CF_ZONES.find(x => x._key === key);
+  if (!z) return;
+  z._prefix = val;
+  if (val.trim()) {
+    z._checked = true;
+    const chk = $('cfzChk_' + rowIdx);
+    if (chk) chk.checked = true;
+  }
+  const batchPrefix = ($('cfZoneBatchPrefix')?.value || '').trim();
+  const pre = $('cfzPre_' + rowIdx);
+  if (pre) pre.textContent = cfZoneFinalName(z.name, z._prefix, batchPrefix);
+}
+
+function selectCFZones(mode) {
+  for (const z of CF_ZONES) {
+    z._checked = mode === 'new' ? !z.added : false;
+  }
+  renderCFZoneRows();
+}
+
+async function applyCFZones(submitNow) {
+  const batchPrefix = ($('cfZoneBatchPrefix')?.value || '').trim();
+  const picked = [];
+  const seen = new Set();
+  for (const z of CF_ZONES) {
+    if (!z._checked) continue;
+    const finalName = cfZoneFinalName(z.name, z._prefix, batchPrefix);
+    if (!seen.has(finalName)) {
+      seen.add(finalName);
+      picked.push(finalName);
+    }
+  }
+  if (!picked.length) {
+    toast('请先勾选至少一个 Zone', 'err');
+    return;
+  }
+  const input = $('newDomainsInput');
+  if (input) input.value = picked.join('\n');
+  if (submitNow) {
+    CF_ZONES = [];
+    if ($('cfZonePicker')) $('cfZonePicker').innerHTML = '';
+    await addDomains();
+  } else {
+    toast('已填入 ' + picked.length + ' 个域名，可继续编辑后点「添加域名」', 'ok');
+  }
+}
+
 function onDomainInputKey(e) {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
@@ -3503,6 +3743,7 @@ async function renderDomains(silent = false) {
           <div class="domain-actions">
             ${r.enabled === false ? '' : (ok ? `<button class="btn btn-secondary btn-sm" onclick="genForDomain('${esc(r.domain)}')">生成地址</button>` : '<button class="btn btn-secondary btn-sm" disabled>不可用</button>')}
             <button class="btn btn-ghost btn-sm" onclick="domainTXT('${esc(r.domain)}','challenge')">生成 TXT</button>
+            <button class="btn btn-ghost btn-sm" onclick="domainCFTXT('${esc(r.domain)}')">CF 写 TXT</button>
             <button class="btn btn-ghost btn-sm" onclick="domainTXT('${esc(r.domain)}','verify')">验证 TXT</button>
             <button class="btn ${r.enabled === false ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="toggleDomain('${esc(r.domain)}',${r.enabled !== false})">${r.enabled === false ? '启用' : '停用'}</button>
             ${r.enabled === false ? '' : `<button class="btn btn-ghost btn-sm" onclick="toggleSend('${esc(r.domain)}',${r.sending !== false})">${r.sending ? '停发' : '发件'}</button>`}
@@ -4191,7 +4432,7 @@ const API_DOCS = [
     cat: '管理 API',
     desc: '域名、密钥、审计、Webhook 与回调管理',
     items: [
-      ['POST','/api/domains/{domain}/challenge','签发 TXT','24 小时内验证','仅主密码'],
+      ['POST','/api/domains/{domain}/challenge','签发 TXT','24 小时内验证；支持 {"cloudflare_sync":true} 自动写 CF TXT','仅主密码'],
       ['POST','/api/domains/{domain}/verify','验证域名','核对 TXT 记录','仅主密码'],
       ['GET','/api/audit/events','安全事件','按 action、result 或 actorId 筛选','仅主密码'],
       ['GET', '/api/domains', '动态域名列表', 'domains=启用+有效，invalid=停用/无效，sending=可发件', 'Key 或 Bearer'],
@@ -4201,6 +4442,7 @@ const API_DOCS = [
       ['PUT', '/api/cloudflare/accounts/{id}', '更新 CF 账号', '修改名称、启停、绑定域名或轮换 Token', '仅主密码'],
       ['DELETE', '/api/cloudflare/accounts/{id}', '删除 CF 账号', '移除后台配置的 Cloudflare 账号', '仅主密码'],
       ['POST', '/api/cloudflare/accounts/{id}/test', '测试 CF 账号', '校验 Token 有效性并返回可见 Zone 数量', '仅主密码'],
+      ['GET', '/api/cloudflare/zones', '拉取 CF Zone', '汇总已启用 CF 账号下全部 Zone（支持 ?account_id= 筛选）', '仅主密码'],
       ['GET', '/api/domains/status', '域名状态', '全量状态含 enabled/sending，仅主密码', '仅主密码'],
       ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool}；开发件自动启用域名', '仅主密码'],
       ['DELETE', '/api/domains/{domain}', '删除域名', '移除域名及全部关联权限', '仅主密码'],

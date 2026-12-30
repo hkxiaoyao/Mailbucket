@@ -197,18 +197,54 @@ func (a *App) verifyDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasSuffix(r.Pattern, "/challenge") {
+		var body map[string]any
+		if err := decodeJSONBody(r.Body, &body); err != nil {
+			problem(w, http.StatusBadRequest, "bad_request", "请求体 JSON 格式无效")
+			return
+		}
+		cfSync, err := optionalBoolField(body, "cloudflare_sync", false)
+		if err != nil {
+			problem(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		cfAccountID := ""
+		if v, ok := body["cloudflare_account_id"]; ok && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				problem(w, http.StatusBadRequest, "bad_request", "cloudflare_account_id 必须是字符串")
+				return
+			}
+			cfAccountID = strings.TrimSpace(s)
+		}
+		var cfAccounts []CloudflareAccount
+		if cfSync {
+			cfAccounts, err = a.resolveCloudflareAccounts(cfAccountID)
+			if err != nil {
+				if cfAccountID != "" {
+					problem(w, http.StatusBadRequest, "bad_cloudflare_account", err.Error())
+				} else {
+					unavailable(w)
+				}
+				return
+			}
+		}
 		p, e := a.proofs()
 		if e != nil || a.fault("random") != nil || a.invalidateDomain(domain, false) != nil {
 			unavailable(w)
 			return
 		}
+		recordName := "_mailbucket." + domain
 		value := "mailbucket-verification=" + randomHex(24)
 		p.Domains[domain] = proof{Value: value, Created: a.now()}
 		if atomicWriteJSON(a.path("domain_verification.json"), p, 0600) != nil {
 			unavailable(w)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "data": map[string]string{"name": "_mailbucket." + domain, "value": value}})
+		data := map[string]any{"name": recordName, "value": value}
+		if cfSync {
+			data["cloudflare_txt"] = a.syncCloudflareTXT(r.Context(), domain, recordName, value, cfAccounts, cfAccountID != "")
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "data": data})
 		return
 	}
 	status := a.verifyTXT(domain)

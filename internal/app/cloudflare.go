@@ -45,6 +45,9 @@ type cfZone struct {
 }
 
 type cfResultInfo struct {
+	Page       int `json:"page"`
+	PerPage    int `json:"per_page"`
+	TotalPages int `json:"total_pages"`
 	TotalCount int `json:"total_count"`
 }
 
@@ -204,20 +207,82 @@ func boundAccountsForDomain(accounts []CloudflareAccount, domain string) []Cloud
 	return matched
 }
 
-func (a *App) syncOneDomainCloudflareMulti(ctx context.Context, accounts []CloudflareAccount, explicitAccount bool, mailHost, domain string, zoneCache map[string]map[string]*cfZone) cloudflareDNSResult {
+type cloudflareTXTResult struct {
+	Status      string `json:"status"`
+	AccountID   string `json:"account_id,omitempty"`
+	AccountName string `json:"account_name,omitempty"`
+	ZoneID      string `json:"zone_id,omitempty"`
+	ZoneName    string `json:"zone_name,omitempty"`
+	RecordName  string `json:"record_name,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+func (a *App) resolveZoneAcrossAccounts(ctx context.Context, accounts []CloudflareAccount, explicitAccount bool, domain string, zoneCache map[string]map[string]*cfZone) (*CloudflareAccount, *cfZone, string, string) {
 	if explicitAccount || len(accounts) == 1 {
-		return a.syncOneDomainCloudflareAccount(ctx, accounts[0], mailHost, domain, zoneCache[accounts[0].ID])
+		acc := accounts[0]
+		zone, err := a.findCloudflareZone(ctx, acc.Token, domain, zoneCache[acc.ID])
+		if err != nil {
+			return &acc, nil, "error", sanitizeCFError(err, acc.Token)
+		}
+		if zone == nil {
+			return &acc, nil, "zone_not_found", ""
+		}
+		return &acc, zone, "", ""
 	}
 
-	// Priority 1: accounts explicitly bound to this domain (longest suffix match).
+	resolveGroup := func(group []CloudflareAccount, final bool) (*CloudflareAccount, *cfZone, string, string, bool) {
+		var hits []cfZoneHit
+		var errMsgs []string
+		tokens := make([]string, 0, len(group))
+		for _, acc := range group {
+			tokens = append(tokens, acc.Token)
+			zone, err := a.findCloudflareZone(ctx, acc.Token, domain, zoneCache[acc.ID])
+			if err != nil {
+				errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", acc.Name, sanitizeCFError(err, acc.Token)))
+				continue
+			}
+			if zone != nil {
+				hits = append(hits, cfZoneHit{account: acc, zone: zone})
+			}
+		}
+		if len(hits) == 0 {
+			if !final && len(errMsgs) == 0 {
+				return nil, nil, "", "", false
+			}
+			if len(errMsgs) > 0 {
+				return nil, nil, "error", sanitizeCFErrorList(strings.Join(errMsgs, "; "), tokens), true
+			}
+			return nil, nil, "zone_not_found", "", true
+		}
+		chosen := hits
+		if len(hits) > 1 {
+			var active []cfZoneHit
+			for _, h := range hits {
+				if strings.EqualFold(h.zone.Status, "active") {
+					active = append(active, h)
+				}
+			}
+			if len(active) > 0 {
+				chosen = active
+			}
+		}
+		if len(chosen) > 1 {
+			names := make([]string, 0, len(chosen))
+			for _, h := range chosen {
+				names = append(names, h.account.Name)
+			}
+			return nil, nil, "ambiguous_zone", "多个 Cloudflare 账号存在同名 Zone（" + strings.Join(names, "、") + "），请手动指定账号", true
+		}
+		acc := chosen[0].account
+		return &acc, chosen[0].zone, "", "", true
+	}
+
 	bound := boundAccountsForDomain(accounts, domain)
 	if len(bound) > 0 {
-		if res, decided := a.resolveAndSyncFromGroup(ctx, bound, mailHost, domain, zoneCache, false); decided {
-			return res
+		if acc, zone, st, errMsg, decided := resolveGroup(bound, false); decided {
+			return acc, zone, st, errMsg
 		}
 	}
-
-	// Priority 2: auto-discover across remaining enabled accounts.
 	boundSet := map[string]bool{}
 	for _, acc := range bound {
 		boundSet[acc.ID] = true
@@ -229,86 +294,152 @@ func (a *App) syncOneDomainCloudflareMulti(ctx context.Context, accounts []Cloud
 		}
 	}
 	if len(rest) == 0 {
-		return cloudflareDNSResult{Domain: domain, Status: "zone_not_found"}
+		return nil, nil, "zone_not_found", ""
 	}
-	res, _ := a.resolveAndSyncFromGroup(ctx, rest, mailHost, domain, zoneCache, true)
-	return res
+	acc, zone, st, errMsg, _ := resolveGroup(rest, true)
+	return acc, zone, st, errMsg
 }
 
-func (a *App) resolveAndSyncFromGroup(ctx context.Context, group []CloudflareAccount, mailHost, domain string, zoneCache map[string]map[string]*cfZone, final bool) (cloudflareDNSResult, bool) {
-	var hits []cfZoneHit
-	var errMsgs []string
-	tokens := make([]string, 0, len(group))
-	for _, acc := range group {
-		tokens = append(tokens, acc.Token)
-		zone, err := a.findCloudflareZone(ctx, acc.Token, domain, zoneCache[acc.ID])
-		if err != nil {
-			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", acc.Name, sanitizeCFError(err, acc.Token)))
-			continue
+func (a *App) syncCloudflareTXT(ctx context.Context, domain, recordName, value string, accounts []CloudflareAccount, explicitAccount bool) cloudflareTXTResult {
+	if len(accounts) == 0 {
+		return cloudflareTXTResult{Status: "skipped_no_token", RecordName: recordName}
+	}
+	zoneCache := make(map[string]map[string]*cfZone, len(accounts))
+	for _, acc := range accounts {
+		zoneCache[acc.ID] = map[string]*cfZone{}
+	}
+	acc, zone, errStatus, errMsg := a.resolveZoneAcrossAccounts(ctx, accounts, explicitAccount, domain, zoneCache)
+	if errStatus != "" {
+		res := cloudflareTXTResult{Status: errStatus, RecordName: recordName, Error: errMsg}
+		if acc != nil {
+			res.AccountID = acc.ID
+			res.AccountName = acc.Name
 		}
-		if zone != nil {
-			hits = append(hits, cfZoneHit{account: acc, zone: zone})
-		}
+		return res
 	}
 
-	if len(hits) == 0 {
-		if !final && len(errMsgs) == 0 {
-			return cloudflareDNSResult{}, false
-		}
-		if len(errMsgs) > 0 {
-			return cloudflareDNSResult{
-				Domain: domain,
-				Status: "error",
-				Error:  sanitizeCFErrorList(strings.Join(errMsgs, "; "), tokens),
-			}, true
-		}
-		return cloudflareDNSResult{Domain: domain, Status: "zone_not_found"}, true
-	}
-
-	chosen := hits
-	if len(hits) > 1 {
-		// Prefer active zones over pending/moved zones when disambiguating.
-		var active []cfZoneHit
-		for _, h := range hits {
-			if strings.EqualFold(h.zone.Status, "active") {
-				active = append(active, h)
-			}
-		}
-		if len(active) == 1 {
-			chosen = active
-		} else if len(active) > 1 {
-			chosen = active
-		}
-	}
-	if len(chosen) > 1 {
-		names := make([]string, 0, len(chosen))
-		for _, h := range chosen {
-			names = append(names, h.account.Name)
-		}
-		return cloudflareDNSResult{
-			Domain: domain,
-			Status: "ambiguous_zone",
-			Error:  "多个 Cloudflare 账号存在同名 Zone（" + strings.Join(names, "、") + "），请手动指定账号",
-		}, true
-	}
-
-	return a.syncWithKnownZone(ctx, chosen[0].account, chosen[0].zone, mailHost, domain), true
-}
-
-func (a *App) syncOneDomainCloudflareAccount(ctx context.Context, acc CloudflareAccount, mailHost, domain string, cache map[string]*cfZone) cloudflareDNSResult {
-	zone, err := a.findCloudflareZone(ctx, acc.Token, domain, cache)
-	if err != nil {
-		return cloudflareDNSResult{
-			Domain: domain, Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+	q := url.Values{}
+	q.Set("type", "TXT")
+	q.Set("name", recordName)
+	var listResp cfDNSListResponse
+	listPath := "/zones/" + url.PathEscape(zone.ID) + "/dns_records?" + q.Encode()
+	if err := a.cfDo(ctx, acc.Token, http.MethodGet, listPath, nil, &listResp); err != nil {
+		return cloudflareTXTResult{
+			Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+			ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
 			Error: sanitizeCFError(err, acc.Token),
 		}
 	}
-	if zone == nil {
-		return cloudflareDNSResult{
-			Domain: domain, Status: "zone_not_found", AccountID: acc.ID, AccountName: acc.Name,
+	if !listResp.Success {
+		return cloudflareTXTResult{
+			Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+			ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+			Error: sanitizeCFError(formatCFAPIErrors(listResp.Errors), acc.Token),
 		}
 	}
-	return a.syncWithKnownZone(ctx, acc, zone, mailHost, domain)
+
+	var staleID string
+	for _, rec := range listResp.Result {
+		if !strings.EqualFold(rec.Type, "TXT") {
+			continue
+		}
+		name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rec.Name)), ".")
+		if name != recordName {
+			continue
+		}
+		content := strings.Trim(strings.TrimSpace(rec.Content), "\"")
+		if content == value {
+			return cloudflareTXTResult{
+				Status: "exists", AccountID: acc.ID, AccountName: acc.Name,
+				ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+			}
+		}
+		if staleID == "" && strings.HasPrefix(content, "mailbucket-verification=") && rec.ID != "" {
+			staleID = rec.ID
+		}
+	}
+
+	payload := cfDNSRecord{
+		Type:    "TXT",
+		Name:    recordName,
+		Content: value,
+		TTL:     120,
+	}
+	var writeResp cfDNSCreateResponse
+	if staleID != "" {
+		updatePath := "/zones/" + url.PathEscape(zone.ID) + "/dns_records/" + url.PathEscape(staleID)
+		if err := a.cfDo(ctx, acc.Token, http.MethodPut, updatePath, payload, &writeResp); err != nil {
+			return cloudflareTXTResult{
+				Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+				ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+				Error: sanitizeCFError(err, acc.Token),
+			}
+		}
+		if !writeResp.Success {
+			return cloudflareTXTResult{
+				Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+				ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+				Error: sanitizeCFError(formatCFAPIErrors(writeResp.Errors), acc.Token),
+			}
+		}
+		return cloudflareTXTResult{
+			Status: "updated", AccountID: acc.ID, AccountName: acc.Name,
+			ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+		}
+	}
+
+	createPath := "/zones/" + url.PathEscape(zone.ID) + "/dns_records"
+	if err := a.cfDo(ctx, acc.Token, http.MethodPost, createPath, payload, &writeResp); err != nil {
+		return cloudflareTXTResult{
+			Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+			ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+			Error: sanitizeCFError(err, acc.Token),
+		}
+	}
+	if !writeResp.Success {
+		return cloudflareTXTResult{
+			Status: "error", AccountID: acc.ID, AccountName: acc.Name,
+			ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+			Error: sanitizeCFError(formatCFAPIErrors(writeResp.Errors), acc.Token),
+		}
+	}
+	return cloudflareTXTResult{
+		Status: "created", AccountID: acc.ID, AccountName: acc.Name,
+		ZoneID: zone.ID, ZoneName: zone.Name, RecordName: recordName,
+	}
+}
+
+func (a *App) fetchAccountZones(ctx context.Context, acc CloudflareAccount) ([]cfZone, error) {
+	const maxPages = 20
+	var out []cfZone
+	for page := 1; page <= maxPages; page++ {
+		var resp cfZonesResponse
+		path := fmt.Sprintf("/zones?per_page=50&page=%d", page)
+		if err := a.cfDo(ctx, acc.Token, http.MethodGet, path, nil, &resp); err != nil {
+			return nil, err
+		}
+		if !resp.Success {
+			return nil, formatCFAPIErrors(resp.Errors)
+		}
+		out = append(out, resp.Result...)
+		if resp.ResultInfo.TotalPages <= page || len(resp.Result) == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (a *App) syncOneDomainCloudflareMulti(ctx context.Context, accounts []CloudflareAccount, explicitAccount bool, mailHost, domain string, zoneCache map[string]map[string]*cfZone) cloudflareDNSResult {
+	acc, zone, errStatus, errMsg := a.resolveZoneAcrossAccounts(ctx, accounts, explicitAccount, domain, zoneCache)
+	if errStatus != "" {
+		res := cloudflareDNSResult{Domain: domain, Status: errStatus, Error: errMsg}
+		if acc != nil {
+			res.AccountID = acc.ID
+			res.AccountName = acc.Name
+		}
+		return res
+	}
+	return a.syncWithKnownZone(ctx, *acc, zone, mailHost, domain)
 }
 
 func (a *App) syncWithKnownZone(ctx context.Context, acc CloudflareAccount, zone *cfZone, mailHost, domain string) cloudflareDNSResult {

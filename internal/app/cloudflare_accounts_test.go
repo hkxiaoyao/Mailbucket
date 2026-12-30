@@ -21,7 +21,9 @@ type mockMultiCloudflare struct {
 	zones   map[string][]multiCFZone  // token -> zones
 	records map[string][]mockCFRecord // token + ":" + zoneID -> records
 	created map[string][]mockCFRecord // token -> created records
+	updated map[string][]mockCFRecord // token -> updated records
 	failTok map[string]bool
+	pageSz  int
 }
 
 func newMockMultiCloudflare(t *testing.T) (*mockMultiCloudflare, *httptest.Server) {
@@ -30,6 +32,7 @@ func newMockMultiCloudflare(t *testing.T) (*mockMultiCloudflare, *httptest.Serve
 		zones:   map[string][]multiCFZone{},
 		records: map[string][]mockCFRecord{},
 		created: map[string][]mockCFRecord{},
+		updated: map[string][]mockCFRecord{},
 		failTok: map[string]bool{},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,19 +54,42 @@ func newMockMultiCloudflare(t *testing.T) (*mockMultiCloudflare, *httptest.Serve
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/zones":
 			wantName := strings.ToLower(r.URL.Query().Get("name"))
-			res := []object{}
+			all := []object{}
 			for _, z := range zones {
 				if wantName == "" || strings.EqualFold(z.Name, wantName) {
 					st := z.Status
 					if st == "" {
 						st = "active"
 					}
-					res = append(res, object{"id": z.ID, "name": z.Name, "status": st})
+					all = append(all, object{"id": z.ID, "name": z.Name, "status": st})
 				}
 			}
+			page := 1
+			if p := r.URL.Query().Get("page"); p != "" {
+				_, _ = fmt.Sscanf(p, "%d", &page)
+			}
+			pageSize := len(all)
+			if m.pageSz > 0 {
+				pageSize = m.pageSz
+			}
+			if pageSize < 1 {
+				pageSize = 1
+			}
+			totalPages := (len(all) + pageSize - 1) / pageSize
+			if totalPages < 1 {
+				totalPages = 1
+			}
+			start := (page - 1) * pageSize
+			end := start + pageSize
+			if start > len(all) {
+				start = len(all)
+			}
+			if end > len(all) {
+				end = len(all)
+			}
 			_ = json.NewEncoder(w).Encode(object{
-				"success": true, "errors": []any{}, "result": res,
-				"result_info": object{"total_count": len(res)},
+				"success": true, "errors": []any{}, "result": all[start:end],
+				"result_info": object{"page": page, "per_page": pageSize, "total_pages": totalPages, "total_count": len(all)},
 			})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/zones/") && strings.HasSuffix(r.URL.Path, "/dns_records"):
 			zoneID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/zones/"), "/dns_records")
@@ -86,6 +112,30 @@ func newMockMultiCloudflare(t *testing.T) (*mockMultiCloudflare, *httptest.Serve
 			rec.ID = fmt.Sprintf("rec-%s-%d", zoneID, len(m.created[tok])+1)
 			m.records[tok+":"+zoneID] = append(m.records[tok+":"+zoneID], rec)
 			m.created[tok] = append(m.created[tok], rec)
+			_ = json.NewEncoder(w).Encode(object{"success": true, "errors": []any{}, "result": rec})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/zones/") && strings.Contains(r.URL.Path, "/dns_records/"):
+			rest := strings.TrimPrefix(r.URL.Path, "/zones/")
+			zoneID, recID, _ := strings.Cut(rest, "/dns_records/")
+			var rec mockCFRecord
+			if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rec.ID = recID
+			key := tok + ":" + zoneID
+			found := false
+			for i := range m.records[key] {
+				if m.records[key][i].ID == recID {
+					m.records[key][i] = rec
+					found = true
+					break
+				}
+			}
+			if !found {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			m.updated[tok] = append(m.updated[tok], rec)
 			_ = json.NewEncoder(w).Encode(object{"success": true, "errors": []any{}, "result": rec})
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -322,4 +372,124 @@ func TestMultiCloudflareAccountAutoRouting(t *testing.T) {
 	if read(t, f.domains) != before {
 		t.Fatal("invalid cloudflare_account_id modified domains.json")
 	}
+}
+
+func TestCloudflarePullZonesAndAutoSyncTXT(t *testing.T) {
+	const tokA = "cf-pull-tok-A-aaaa"
+	const tokB = "cf-pull-tok-B-bbbb"
+	const tokBad = "cf-pull-tok-BAD-xxxx"
+	t.Setenv("CLOUDFLARE_API_TOKEN", "")
+
+	f := newFixture(t)
+	f.cfg.MailHost = "mx.pulltest.org"
+	f.restart(t)
+	t.Cleanup(func() { _ = f.application.Close() })
+
+	cf, srv := newMockMultiCloudflare(t)
+	cf.pageSz = 1 // Force multi-page pagination!
+	cf.zones[tokA] = []multiCFZone{
+		{ID: "za-1", Name: "example.com", Status: "active"},
+		{ID: "za-2", Name: "fresh-a.org", Status: "active"},
+	}
+	cf.zones[tokB] = []multiCFZone{
+		{ID: "zb-1", Name: "123.com", Status: "active"},
+	}
+	cf.failTok[tokBad] = true
+	// Seed an unrelated TXT record at _mailbucket.123.123.123.com to ensure it is never overwritten.
+	cf.records[tokB+":zb-1"] = []mockCFRecord{
+		{ID: "other-txt", Type: "TXT", Name: "_mailbucket.123.123.123.com", Content: "keep-me-untouched", TTL: 300},
+	}
+	f.application.SetCloudflareForTest(srv.URL, srv.Client())
+
+	// Auth checks on /api/cloudflare/zones.
+	f.expect(t, http.MethodGet, "/api/cloudflare/zones", "", "", http.StatusUnauthorized)
+	f.expect(t, http.MethodGet, "/api/cloudflare/zones", childKey, "", http.StatusForbidden)
+
+	// Challenge with cloudflare_sync=true before any CF account exists reports skipped_no_token.
+	w := f.expect(t, http.MethodPost, domainAPI+"/challenge", masterKey, `{"cloudflare_sync":true}`, http.StatusOK)
+	chalData := asMap(decode(t, w)["data"])
+	if asMap(chalData["cloudflare_txt"])["status"] != "skipped_no_token" {
+		t.Fatalf("expected skipped_no_token, got %#v", chalData)
+	}
+
+	// Create accounts A, B, and a broken account.
+	createAcc := func(name, tok string) string {
+		res := f.expect(t, http.MethodPost, "/api/cloudflare/accounts", masterKey, jsonBody(object{"name": name, "token": tok}), http.StatusOK)
+		return required(t, asMap(decode(t, res)["data"]), "id")
+	}
+	idA := createAcc("账号A", tokA)
+	idB := createAcc("账号B", tokB)
+	_ = createAcc("异常账号", tokBad)
+
+	// Pull zones across all enabled accounts (paginated + partial error resilience + no token leak).
+	w = f.expect(t, http.MethodGet, "/api/cloudflare/zones", masterKey, "", http.StatusOK)
+	excludes(t, w.Body.String(), tokA, tokB, tokBad)
+	zData := asMap(decode(t, w)["data"])
+	zones := zData["zones"].([]any)
+	errs := zData["errors"].([]any)
+	if len(zones) != 3 || len(errs) != 1 {
+		t.Fatalf("expected 3 zones and 1 account error, got zones=%#v errs=%#v", zones, errs)
+	}
+	byName := map[string]map[string]any{}
+	for _, raw := range zones {
+		row := asMap(raw)
+		byName[str(row["name"])] = row
+	}
+	if byName["example.com"]["added"] != true || byName["fresh-a.org"]["added"] != false || byName["123.com"]["account_id"] != idB {
+		t.Fatalf("zone metadata mismatch: %#v", byName)
+	}
+
+	// Filter by ?account_id=idA.
+	w = f.expect(t, http.MethodGet, "/api/cloudflare/zones?account_id="+idA, masterKey, "", http.StatusOK)
+	onlyA := asMap(decode(t, w)["data"])["zones"].([]any)
+	if len(onlyA) != 2 {
+		t.Fatalf("expected 2 zones for account A, got %#v", onlyA)
+	}
+
+	// Hot-add subdomain 123.123.123.com (resolved to parent zone 123.com in Account B).
+	f.expect(t, http.MethodPost, "/api/domains", masterKey, `{"domain":"123.123.123.com","check":false}`, http.StatusOK)
+
+	// First challenge with cloudflare_sync=true creates _mailbucket.123.123.123.com TXT in Account B.
+	w = f.expect(t, http.MethodPost, "/api/domains/123.123.123.com/challenge", masterKey, `{"cloudflare_sync":true}`, http.StatusOK)
+	excludes(t, w.Body.String(), tokA, tokB, tokBad)
+	c1 := asMap(decode(t, w)["data"])
+	val1 := required(t, c1, "value")
+	cfTxt1 := asMap(c1["cloudflare_txt"])
+	if cfTxt1["status"] != "created" || cfTxt1["account_id"] != idB || cfTxt1["zone_name"] != "123.com" || cfTxt1["record_name"] != "_mailbucket.123.123.123.com" {
+		t.Fatalf("first cf txt=%#v", cfTxt1)
+	}
+	// Must NOT bypass real DNS verify!
+	excludes(t, f.public(t), "123.123.123.com")
+
+	// Second challenge with cloudflare_sync=true updates the previous mailbucket-verification TXT
+	// and keeps unrelated TXT record untouched.
+	w = f.expect(t, http.MethodPost, "/api/domains/123.123.123.com/challenge", masterKey, `{"cloudflare_sync":true}`, http.StatusOK)
+	c2 := asMap(decode(t, w)["data"])
+	val2 := required(t, c2, "value")
+	if val2 == val1 {
+		t.Fatal("challenge did not rotate value")
+	}
+	cfTxt2 := asMap(c2["cloudflare_txt"])
+	if cfTxt2["status"] != "updated" || cfTxt2["account_id"] != idB {
+		t.Fatalf("second cf txt=%#v", cfTxt2)
+	}
+	// Check records on zb-1: 2 MX + 1 unrelated TXT + 1 updated verification TXT = 4 total.
+	var txtVals []string
+	for _, rec := range cf.records[tokB+":zb-1"] {
+		if rec.Type == "TXT" && rec.Name == "_mailbucket.123.123.123.com" {
+			txtVals = append(txtVals, rec.Content)
+		}
+	}
+	if len(txtVals) != 2 || !containsSlice(txtVals, "keep-me-untouched") || !containsSlice(txtVals, val2) {
+		t.Fatalf("unexpected TXT records on zb-1: %#v", txtVals)
+	}
+
+	// Real verify succeeds once DNS TXT lookup returns the synced record.
+	f.txt(t, func(name string) ([]string, error) {
+		if name == "_mailbucket.123.123.123.com" {
+			return txtVals, nil
+		}
+		return nil, nil
+	})
+	f.expect(t, http.MethodPost, "/api/domains/123.123.123.com/verify", masterKey, "", http.StatusOK)
 }
