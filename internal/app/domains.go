@@ -4,10 +4,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 )
+
+const maxAddDomains = 200
 
 func normalizeKey(k *Key, data []byte) error {
 	var fields map[string]json.RawMessage
@@ -258,4 +262,232 @@ func (a *App) renewProofs() {
 			a.verifyTXT(d)
 		}
 	}
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeAddDomain(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	s = strings.ToLower(s)
+	s = strings.TrimSuffix(s, ".")
+	s = strings.TrimPrefix(s, "*.")
+	if !validDomain(s) {
+		return "", false
+	}
+	if net.ParseIP(s) != nil {
+		return "", false
+	}
+	if idx := strings.LastIndexByte(s, '.'); idx >= 0 && isAllDigits(s[idx+1:]) {
+		return "", false
+	}
+	return s, true
+}
+
+func extractDomainInputs(body map[string]any) ([]string, error) {
+	var raw []string
+	if v, ok := body["domain"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, errors.New("domain 必须是字符串")
+		}
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			raw = append(raw, trimmed)
+		}
+	}
+	if v, ok := body["domains"]; ok && v != nil {
+		items, ok := v.([]any)
+		if !ok {
+			return nil, errors.New("domains 必须是字符串数组")
+		}
+		for _, item := range items {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("domains 元素必须是字符串")
+			}
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				raw = append(raw, trimmed)
+			}
+		}
+	}
+	if v, ok := body["text"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, errors.New("text 必须是字符串")
+		}
+		parts := strings.FieldsFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || r == ',' || r == '，'
+		})
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				raw = append(raw, trimmed)
+			}
+		}
+	}
+	return raw, nil
+}
+
+func optionalBoolField(body map[string]any, key string, fallback bool) (bool, error) {
+	v, ok := body[key]
+	if !ok || v == nil {
+		return fallback, nil
+	}
+	b, ok := v.(bool)
+	if !ok {
+		return false, errors.New(key + " 必须是布尔值")
+	}
+	return b, nil
+}
+
+func (a *App) apiDomainsAdd(w http.ResponseWriter, r *http.Request) {
+	if !a.requireMaster(w, r, false) {
+		return
+	}
+	var body map[string]any
+	if err := decodeJSONBody(r.Body, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": "请求体 JSON 格式无效", "errorCode": "bad_request", "invalid": []string{},
+		})
+		return
+	}
+	check, err := optionalBoolField(body, "check", true)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": err.Error(), "errorCode": "bad_request", "invalid": []string{},
+		})
+		return
+	}
+	dnsSync, err := optionalBoolField(body, "dns_sync", true)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": err.Error(), "errorCode": "bad_request", "invalid": []string{},
+		})
+		return
+	}
+	rawInputs, err := extractDomainInputs(body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": err.Error(), "errorCode": "bad_request", "invalid": []string{},
+		})
+		return
+	}
+	if len(rawInputs) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": "请输入至少一个域名", "errorCode": "missing_domain", "invalid": []string{},
+		})
+		return
+	}
+	if len(rawInputs) > maxAddDomains {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": "单次最多添加 200 个域名", "errorCode": "too_many_domains", "invalid": []string{},
+		})
+		return
+	}
+
+	validDomains := make([]string, 0, len(rawInputs))
+	invalidDomains := make([]string, 0)
+	seenValid := map[string]struct{}{}
+	seenInvalid := map[string]struct{}{}
+	for _, raw := range rawInputs {
+		normalized, ok := normalizeAddDomain(raw)
+		if !ok {
+			if _, dup := seenInvalid[raw]; !dup {
+				seenInvalid[raw] = struct{}{}
+				invalidDomains = append(invalidDomains, raw)
+			}
+			continue
+		}
+		if _, dup := seenValid[normalized]; !dup {
+			seenValid[normalized] = struct{}{}
+			validDomains = append(validDomains, normalized)
+		}
+	}
+	if len(validDomains) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "success": false, "error": "没有有效域名", "errorCode": "invalid_domain", "invalid": invalidDomains,
+		})
+		return
+	}
+
+	meta, err := a.loadDomainMeta()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "domains unavailable"})
+		return
+	}
+	all := stringSlice(meta["domains"])
+	if all == nil {
+		all = []string{}
+	}
+	allSet := stringSet(all)
+	enabled := stringSet(stringSlice(meta["enabled"]))
+	if _, exists := meta["enabled"]; !exists {
+		enabled = stringSet(all)
+	}
+	suspended := stringSet(stringSlice(meta["suspended"]))
+
+	added := make([]string, 0, len(validDomains))
+	existing := make([]string, 0, len(validDomains))
+	dirty := false
+	for _, d := range validDomains {
+		if hasString(allSet, d) {
+			existing = append(existing, d)
+			if !hasString(enabled, d) || hasString(suspended, d) {
+				enabled[d] = struct{}{}
+				delete(suspended, d)
+				dirty = true
+			}
+		} else {
+			added = append(added, d)
+			all = append(all, d)
+			allSet[d] = struct{}{}
+			enabled[d] = struct{}{}
+			delete(suspended, d)
+			dirty = true
+		}
+	}
+	if dirty {
+		meta["domains"] = all
+		meta["enabled"] = sortedStrings(enabled)
+		if _, exists := meta["suspended"]; exists || len(suspended) > 0 {
+			meta["suspended"] = sortedStrings(suspended)
+		}
+		if err := atomicWriteJSON(a.cfg.DomainsFile, meta, 0o600); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存域名失败"})
+			return
+		}
+	}
+
+	dnsRecords := buildManualDNSRecords(validDomains, a.mailHost())
+	cfResults := make([]cloudflareDNSResult, 0)
+	if dnsSync {
+		cfResults = a.syncCloudflareDNS(r.Context(), validDomains)
+	}
+	if check {
+		a.triggerHealthCheck()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true,
+		"data": map[string]any{
+			"added":            added,
+			"existing":         existing,
+			"invalid":          invalidDomains,
+			"domains":          all,
+			"dns_records":      dnsRecords,
+			"cloudflare_dns":   cfResults,
+			"restart_required": false,
+		},
+	})
 }

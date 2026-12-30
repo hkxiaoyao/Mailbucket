@@ -45,6 +45,8 @@ func auditAction(pattern string, b map[string]any) string {
 		return "token.refresh"
 	case "POST /v1/token/revoke":
 		return "token.revoke"
+	case "POST /api/domains":
+		return "domain.add"
 	case "POST /api/domains/{domain}/verify":
 		return "domain.verify"
 	case "POST /api/domains/{domain}/challenge":

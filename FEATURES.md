@@ -297,6 +297,10 @@ SMTP 会限制未认证中继和未授权 From 域名。
 支持：
 
 - 域名列表；
+- 域名热添加（支持单个、数组、批量粘贴，原子写入 `domains.json`，立即生效无需重启）；
+- 域名自动规范化与校验（去空格、转小写、去尾点、去 `*.` 前缀，拒绝 URL、IP、通配符和畸形域名，单次上限 200 个）；
+- Cloudflare 自动同步 DNS（从环境变量 `CLOUDFLARE_API_TOKEN` 读取 Token，配合 `MAILGO_MAIL_HOST` 自动查找所属 Zone 并确保 `<domain>` 与 `*.<domain>` 的 `MX 10` 记录存在，TTL 300；已有冲突 MX 仅报 `conflict` 不覆盖不删除）；
+- 添加后异步触发 MX 健康检测；
 - 域名启用；
 - 域名停用；
 - 删除域名；
@@ -315,11 +319,21 @@ SMTP 会限制未认证中继和未授权 From 域名。
 
 ```http
 GET    /api/domains
+POST   /api/domains
 GET    /api/domains/status
 PUT    /api/domains/{domain}
 DELETE /api/domains/{domain}
+POST   /api/domains/{domain}/challenge
+POST   /api/domains/{domain}/verify
 GET    /v1/domains
 ```
+
+`POST /api/domains`（仅主密码 / 管理员会话，走 CSRF、限流与 `domain.add` 审计日志）：
+
+- 请求体支持三种输入：`{"domain":"example.com"}`、`{"domains":["a.com","b.com"]}`、`{"text":"a.com,b.com\nc.com"}`（逗号、空格、换行分隔）；
+- 可选字段：`"check": false` 跳过异步 MX 健康检测，`"dns_sync": false` 跳过 Cloudflare DNS 同步；
+- 新域名加入 `domains` 与 `enabled`（不自动开启 `sending`，仍需完成 TXT 所有权验证与 MX 健康检测后进入可用列表）；重复添加幂等，已停用域名会自动重新启用；
+- 响应返回 `added`、`existing`、`invalid`、`domains`、手动配置所需的 `dns_records`、逐域名的 `cloudflare_dns` 同步状态（`created` / `exists` / `conflict` / `zone_not_found` / `skipped_no_token` / `skipped_mail_host` / `error`）以及 `restart_required: false`；全部输入无效时返回 `400` 并携带 `invalid` 列表。
 
 ## 10. DKIM
 

@@ -1124,6 +1124,96 @@ button {
   margin-top: 14px;
 }
 
+.domain-add-box {
+  margin-bottom: 16px;
+  display: grid;
+  gap: 10px;
+}
+
+.domain-add-input {
+  height: auto;
+  min-height: 42px;
+  padding: 9px 12px;
+  resize: vertical;
+  line-height: 1.5;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.domain-add-result {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel2);
+  display: grid;
+  gap: 8px;
+}
+
+.domain-res-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.domain-res-row {
+  padding: 9px 11px;
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  background: var(--input);
+  display: grid;
+  gap: 6px;
+}
+
+.domain-res-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.domain-res-name {
+  font: 700 12.5px var(--mono);
+  color: var(--text);
+}
+
+.domain-res-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.domain-res-tag.ok {
+  color: var(--green);
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.domain-res-tag.warn {
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.domain-res-tag.err {
+  color: var(--red);
+  border-color: rgba(244, 63, 94, 0.35);
+  background: rgba(244, 63, 94, 0.1);
+}
+
+.domain-res-dns {
+  font: 11px/1.6 var(--mono);
+  color: var(--dim);
+  word-break: break-all;
+}
+
 /* === API Keys & Webhooks === */
 .key-row, .webhook-row {
   display: grid;
@@ -2152,6 +2242,13 @@ button {
             <button class="btn btn-secondary btn-sm" id="domainRefresh" onclick="refreshDomainHealth()">重新检测</button>
           </div>
         </div>
+        <div class="domain-add-box" id="domainAddBox" style="display:none">
+          <div class="toolbar" style="align-items:flex-start">
+            <textarea class="input grow domain-add-input" id="newDomainsInput" rows="2" placeholder="输入域名（支持逗号、空格或换行批量粘贴；回车提交，Shift+回车换行）" onkeydown="onDomainInputKey(event)"></textarea>
+            <button class="btn btn-primary" id="domainAddBtn" onclick="addDomains()">添加域名</button>
+          </div>
+          <div id="domainAddResult"></div>
+        </div>
         <div class="domain-grid" id="domainGrid"></div>
       </div>
     </section>
@@ -2713,7 +2810,7 @@ function clearSession() {
   stopDomainsAuto();
   _recentCache = [];
   for (const key of Object.keys(COPY_CACHE)) delete COPY_CACHE[key];
-  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','domainGrid','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
+  for (const id of ['historyList','historyStats','historyDetail','mailList','mailDetail','recentList','sendLog','keyList','auditStats','whList','domainGrid','domainAddResult','historySettingsForm','historySavedViews','curMailbox','confirmMsg']) {
     if ($(id)) $(id).innerHTML = '';
   }
   for (const field of document.querySelectorAll('#mainApp input:not([type=checkbox]), #mainApp textarea')) field.value = '';
@@ -3200,8 +3297,149 @@ async function domainTXT(domain, action) {
   renderDomains();
 }
 
+function onDomainInputKey(e) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    addDomains();
+  }
+}
+
+function describeCFStatus(cf) {
+  if (!cf) return { label: '未执行 CF 同步，需手动配 DNS', cls: 'warn', manual: true };
+  switch (cf.status) {
+    case 'created':
+      return { label: 'CF DNS 已自动写入' + (cf.zone_name ? ' (' + cf.zone_name + ')' : ''), cls: 'ok', manual: false };
+    case 'exists':
+      return { label: 'CF DNS 已存在' + (cf.zone_name ? ' (' + cf.zone_name + ')' : ''), cls: 'ok', manual: false };
+    case 'conflict':
+      return { label: 'CF DNS 冲突（保留原 MX，未覆盖）', cls: 'warn', manual: true };
+    case 'zone_not_found':
+      return { label: '未找到所属 CF Zone，需手动配 DNS', cls: 'warn', manual: true };
+    case 'skipped_no_token':
+      return { label: '未配置 CF Token，需手动配 DNS', cls: 'warn', manual: true };
+    case 'skipped_mail_host':
+      return { label: '邮件主机为默认值，跳过 CF 同步', cls: 'warn', manual: true };
+    case 'error':
+      return { label: 'CF 同步失败' + (cf.error ? '：' + cf.error : ''), cls: 'err', manual: true };
+    default:
+      return { label: cf.status || '需手动配 DNS', cls: 'warn', manual: true };
+  }
+}
+
+function renderDomainAddResult(data, errText = '') {
+  const box = $('domainAddResult');
+  if (!box) return;
+  const added = data?.added || [];
+  const existing = data?.existing || [];
+  const invalid = data?.invalid || [];
+  const cfMap = new Map((data?.cloudflare_dns || []).map(x => [x.domain, x]));
+  const dnsMap = new Map((data?.dns_records || []).map(x => [x.domain, x]));
+  if (!added.length && !existing.length && !invalid.length && !errText) {
+    box.innerHTML = '';
+    return;
+  }
+  const rows = [];
+  const buildValidRow = (d, tagText, tagCls) => {
+    const cf = cfMap.get(d);
+    const info = describeCFStatus(cf);
+    const rec = dnsMap.get(d);
+    let dnsHtml = '';
+    if (info.manual && rec) {
+      const lines = [...(rec.mx || []), ...(rec.wildcard_mx || [])];
+      if (lines.length) {
+        dnsHtml = `<div class="domain-res-dns">需手动配置 MX：<br>${lines.map(l => esc(l)).join('<br>')}</div>`;
+      }
+    }
+    return `
+      <div class="domain-res-row">
+        <div class="domain-res-top">
+          <span class="domain-res-name">${esc(d)}</span>
+          <span class="domain-res-tag ${tagCls}">${esc(tagText)}</span>
+          <span class="domain-res-tag ${info.cls}">${esc(info.label)}</span>
+        </div>
+        ${dnsHtml}
+      </div>
+    `;
+  };
+  for (const d of added) rows.push(buildValidRow(d, '新增', 'ok'));
+  for (const d of existing) rows.push(buildValidRow(d, '已存在（已启用）', 'warn'));
+  for (const d of invalid) {
+    rows.push(`
+      <div class="domain-res-row">
+        <div class="domain-res-top">
+          <span class="domain-res-name">${esc(d)}</span>
+          <span class="domain-res-tag err">无效域名</span>
+        </div>
+      </div>
+    `);
+  }
+  const summary = errText
+    ? errText
+    : `新增 ${added.length} · 已存在 ${existing.length} · 无效 ${invalid.length} · 无需重启，已异步触发 MX 检测`;
+  box.innerHTML = `
+    <div class="domain-add-result">
+      <div class="domain-res-head">
+        <span>${esc(summary)}</span>
+        <button class="btn btn-ghost btn-sm" onclick="$('domainAddResult').innerHTML=''">清除</button>
+      </div>
+      ${rows.join('')}
+    </div>
+  `;
+}
+
+async function addDomains() {
+  const input = $('newDomainsInput');
+  const btn = $('domainAddBtn');
+  const text = (input?.value || '').trim();
+  if (!text) {
+    toast('请输入至少一个域名', 'err');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '添加中…';
+  try {
+    const r = await sessionFetch('/api/domains', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    if (r.status === 403) {
+      toast('仅主密码可添加域名', 'err');
+      return;
+    }
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (r.status === 429) {
+      toast('请求过多，请稍后重试', 'err');
+      return;
+    }
+    if (!r.ok) {
+      if (d.invalid?.length) {
+        renderDomainAddResult({ invalid: d.invalid }, d.error || '全部域名无效');
+      }
+      toast(d.error || ('添加失败 ' + r.status), 'err');
+      return;
+    }
+    input.value = '';
+    const data = d.data || {};
+    renderDomainAddResult(data);
+    const parts = [];
+    if (data.added?.length) parts.push('新增 ' + data.added.length);
+    if (data.existing?.length) parts.push('已存在 ' + data.existing.length);
+    if (data.invalid?.length) parts.push('无效 ' + data.invalid.length);
+    toast(parts.length ? '域名已更新：' + parts.join('，') : '域名已更新', 'ok');
+    await loadDomains(true);
+    renderDomains();
+  } catch (e) {
+    toast('添加失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '添加域名';
+  }
+}
+
 async function renderDomains(silent = false) {
   const g = $('domainGrid');
+  const addBox = $('domainAddBox');
   let rows = null, checkedAt = '';
   try {
     const r = await sessionFetch('/api/domains/status', { headers: {} });
@@ -3212,6 +3450,7 @@ async function renderDomains(silent = false) {
     }
   } catch {}
 
+  if (addBox) addBox.style.display = rows ? '' : 'none';
   if (rows) {
     g.innerHTML = rows.map(r => {
       const ok = r.mx_ok && r.verified, pending = r.valid == null;
@@ -3738,6 +3977,7 @@ const API_DOCS = [
       ['POST','/api/domains/{domain}/verify','验证域名','核对 TXT 记录','仅主密码'],
       ['GET','/api/audit/events','安全事件','按 action、result 或 actorId 筛选','仅主密码'],
       ['GET', '/api/domains', '动态域名列表', 'domains=启用+有效，invalid=停用/无效，sending=可发件', 'Key 或 Bearer'],
+      ['POST', '/api/domains', '热添加域名', 'body:{domain|domains|text,check?,dns_sync?}；立即写入 domains.json 并可选同步 CF MX', '仅主密码'],
       ['GET', '/api/domains/status', '域名状态', '全量状态含 enabled/sending，仅主密码', '仅主密码'],
       ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool}；开发件自动启用域名', '仅主密码'],
       ['DELETE', '/api/domains/{domain}', '删除域名', '移除域名及全部关联权限', '仅主密码'],

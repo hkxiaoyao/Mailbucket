@@ -442,12 +442,12 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 			handler(w, r)
 			return
 		}
-		managed := strings.HasPrefix(path, "/api/") && path != "/api/wh/watch" && path != "/api/domains" || strings.HasPrefix(path, "/v1/me/") || strings.HasPrefix(path, "/send")
+		managed := strings.HasPrefix(path, "/api/") && path != "/api/wh/watch" && !(path == "/api/domains" && method == "GET") || strings.HasPrefix(path, "/v1/me/") || strings.HasPrefix(path, "/send")
 		if managed && !c.master || path == "/send" && !a.sending {
 			deny(w, 403)
 			return
 		}
-		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes")
+		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains")
 		if c.mode == authTemp {
 			scope := "read"
 			switch {

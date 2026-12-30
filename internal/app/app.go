@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 
 	"regexp"
 	"sort"
@@ -115,7 +116,11 @@ func (c Config) withDefaults() Config {
 		c.InbucketURL = "http://127.0.0.1:9000"
 	}
 	if c.MailHost == "" {
-		c.MailHost = "mail.example.com"
+		if v := strings.TrimSpace(os.Getenv("MAILGO_MAIL_HOST")); v != "" {
+			c.MailHost = v
+		} else {
+			c.MailHost = "mail.example.com"
+		}
 	}
 	return c
 }
@@ -236,12 +241,19 @@ type App struct {
 
 	mxMu     sync.RWMutex
 	mxLookup func(string) ([]string, error)
+	healthMu sync.Mutex
+
+	cfMu      sync.RWMutex
+	cfBaseURL string
+	cfClient  *http.Client
 
 	sendMu     sync.RWMutex
 	rawSender  func(mx, from string, to []string, raw []byte) error
 	dkimSigner func(raw []byte, domain string) ([]byte, error)
 
 	stopOnce sync.Once
+	stopMu   sync.Mutex
+	stopped  bool
 	stopCh   chan struct{}
 	jobsWG   sync.WaitGroup
 
@@ -254,15 +266,17 @@ func New(cfg Config) (*App, error) {
 		return nil, errors.New("required paths are empty")
 	}
 	a := &App{
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
-		client:   &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
-		watched:  make(map[string]bool),
-		seen:     make(map[string]map[string]struct{}),
-		stats:    defaultStats(),
-		usage:    make(map[string]usageRow),
-		mxLookup: netMXLookup,
-		stopCh:   make(chan struct{}),
+		cfg:       cfg,
+		mux:       http.NewServeMux(),
+		client:    &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
+		watched:   make(map[string]bool),
+		seen:      make(map[string]map[string]struct{}),
+		stats:     defaultStats(),
+		usage:     make(map[string]usageRow),
+		mxLookup:  netMXLookup,
+		cfBaseURL: defaultCloudflareBaseURL,
+		cfClient:  &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect},
+		stopCh:    make(chan struct{}),
 	}
 	a.rawSender = smtpRawSender
 	a.dkimSigner = a.signDKIM
@@ -293,6 +307,7 @@ func (a *App) routes() {
 	a.route("OPTIONS /auth", a.authRequest)
 
 	a.route("GET /api/domains", a.apiDomains)
+	a.route("POST /api/domains", a.apiDomainsAdd)
 	a.route("GET /api/domains/status", a.apiDomainsStatus)
 	a.route("PUT /api/domains/{domain}", a.apiDomainToggle)
 	a.route("DELETE /api/domains/{domain}", a.apiDomainDelete)

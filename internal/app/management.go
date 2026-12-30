@@ -253,6 +253,7 @@ func (a *App) apiDomainsStatus(w http.ResponseWriter, r *http.Request) {
 		row := map[string]any{
 			"domain": domain, "enabled": hasString(enabledSet, domain), "sending": hasString(sendingSet, domain),
 			"valid": nil, "mx_ok": nil, "wild_ok": nil, "mx": "", "wildcard_mx": "", "pending": true,
+			"verified": a.verified(domain),
 		}
 		if h, ok := health[domain]; ok {
 			for _, field := range []string{"valid", "mx_ok", "wild_ok", "mx", "wildcard_mx"} {

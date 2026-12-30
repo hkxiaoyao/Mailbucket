@@ -179,9 +179,30 @@ func (a *App) startJobs() {
 }
 
 func (a *App) Close() error {
-	a.stopOnce.Do(func() { close(a.stopCh) })
+	a.stopOnce.Do(func() {
+		a.stopMu.Lock()
+		a.stopped = true
+		close(a.stopCh)
+		a.stopMu.Unlock()
+	})
 	a.jobsWG.Wait()
 	return a.Flush()
+}
+
+func (a *App) triggerHealthCheck() {
+	a.stopMu.Lock()
+	if a.stopped {
+		a.stopMu.Unlock()
+		return
+	}
+	a.jobsWG.Add(1)
+	a.stopMu.Unlock()
+	go func() {
+		defer a.jobsWG.Done()
+		a.healthMu.Lock()
+		defer a.healthMu.Unlock()
+		_, _ = a.runHealthCheck()
+	}()
 }
 
 // SetMXLookupForTest injects deterministic DNS behavior for contract tests.
