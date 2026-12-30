@@ -220,7 +220,9 @@ func (a *App) verifyDomain(w http.ResponseWriter, r *http.Request) {
 		if cfSync {
 			cfAccounts, err = a.resolveCloudflareAccounts(cfAccountID)
 			if err != nil {
-				if cfAccountID != "" {
+				if errors.Is(err, errCloudflareDecrypt) {
+					problem(w, http.StatusConflict, "cloudflare_decrypt_failed", err.Error())
+				} else if cfAccountID != "" {
 					problem(w, http.StatusBadRequest, "bad_cloudflare_account", err.Error())
 				} else {
 					unavailable(w)
@@ -429,7 +431,10 @@ func (a *App) apiDomainsAdd(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			code := "bad_cloudflare_account"
 			statusCode := http.StatusBadRequest
-			if cfAccountID == "" {
+			if errors.Is(err, errCloudflareDecrypt) {
+				code = "cloudflare_decrypt_failed"
+				statusCode = http.StatusConflict
+			} else if cfAccountID == "" {
 				code = "unavailable"
 				statusCode = http.StatusServiceUnavailable
 			}

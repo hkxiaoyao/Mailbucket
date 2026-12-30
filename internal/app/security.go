@@ -84,6 +84,9 @@ func (a *App) initialize() error {
 	if err := a.prepareState(); err != nil {
 		return err
 	}
+	if err := a.migrateCloudflareTokens(); err != nil {
+		return err
+	}
 	return a.restoreAccounts()
 }
 func (a *App) trustedIP(ip netip.Addr) bool {
@@ -447,7 +450,7 @@ func (a *App) route(pattern string, handler http.HandlerFunc) {
 			deny(w, 403)
 			return
 		}
-		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts")
+		create := method == "POST" && (path == "/v1/accounts" || path == "/v1/accounts/wildcard" || path == "/api/wh/watch" || path == "/api/history/mailboxes" || path == "/api/domains" || path == "/api/cloudflare/accounts" || path == "/api/cloudflare/rekey")
 		if c.mode == authTemp {
 			scope := "read"
 			switch {

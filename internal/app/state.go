@@ -232,7 +232,7 @@ func (a *App) adminStateOK(path string) bool {
 		}
 	}
 	if strings.HasPrefix(path, "/api/cloudflare") {
-		if _, err := a.readCloudflareDocument(); err != nil {
+		if _, _, err := a.readStoredCloudflareDocument(); err != nil {
 			return false
 		}
 	}

@@ -3913,13 +3913,16 @@ async function loadCFAccounts(silent = false) {
       list.innerHTML = '<div class="empty"><div>尚未配置 Cloudflare 账号<br>添加 API Token（Zone:Read + DNS:Edit）后，热添加域名将自动写入 MX 记录</div></div>';
       return;
     }
-    list.innerHTML = CF_ACCOUNTS.map(a => `
+    const rekeyBanner = data.rekey_required
+      ? `<div class="domain-res-row" style="margin-bottom:10px;border-color:rgba(245,158,11,0.45)"><div class="domain-res-top"><span class="domain-res-tag warn">主密码可能已变更，部分 Cloudflare Token 无法解密</span><button class="btn btn-primary btn-sm" onclick="rekeyCFAccounts()">用原主密码重新加密</button></div></div>`
+      : '';
+    list.innerHTML = rekeyBanner + CF_ACCOUNTS.map(a => `
       <div class="key-row">
         <div>
           <div class="key-name">${esc(a.name)}</div>
           <div class="key-meta">
-            ${a.source === 'env' ? '环境变量' : '后台配置'}
-            · ${a.enabled ? '<span style="color:var(--green)">已启用</span>' : '<span style="color:var(--dim)">已停用</span>'}
+            ${a.source === 'env' ? '环境变量' : ('后台配置' + (a.enc ? ' · ' + esc(a.enc) + ' 加密' : ''))}
+            · ${a.decrypt_error ? '<span style="color:var(--red)">解密失败（请重加密或换 Token）</span>' : (a.enabled ? '<span style="color:var(--green)">已启用</span>' : '<span style="color:var(--dim)">已停用</span>')}
             ${a.created_at ? ' · ' + esc(a.created_at) : ''}
           </div>
         </div>
@@ -4042,6 +4045,28 @@ async function rotateCFAccountToken(id, name) {
     await loadCFAccounts();
   } catch (e) {
     toast(e.message || '更新失败', 'err');
+  }
+}
+
+async function rekeyCFAccounts() {
+  const oldKey = await promptUI({
+    title: '重新加密 Cloudflare Token',
+    message: '请输入变更前的原主密码（API_KEY），系统将使用当前主密码重新加密所有已保存的 Cloudflare Token。',
+    value: ''
+  });
+  if (!oldKey) return;
+  try {
+    const r = await sessionFetch('/api/cloudflare/rekey', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ old_master_key: oldKey })
+    });
+    const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : {};
+    if (!r.ok) throw Error(d.error || ('重新加密失败 ' + r.status));
+    toast('已重新加密 ' + (d.data?.rekeyed ?? 0) + ' 个 Cloudflare 账号', 'ok');
+    await loadCFAccounts();
+  } catch (e) {
+    toast(e.message || '重新加密失败', 'err');
   }
 }
 
@@ -4442,6 +4467,7 @@ const API_DOCS = [
       ['PUT', '/api/cloudflare/accounts/{id}', '更新 CF 账号', '修改名称、启停、绑定域名或轮换 Token', '仅主密码'],
       ['DELETE', '/api/cloudflare/accounts/{id}', '删除 CF 账号', '移除后台配置的 Cloudflare 账号', '仅主密码'],
       ['POST', '/api/cloudflare/accounts/{id}/test', '测试 CF 账号', '校验 Token 有效性并返回可见 Zone 数量', '仅主密码'],
+      ['POST', '/api/cloudflare/rekey', '重加密 CF Token', '主密码变更后提供 old_master_key 重新加密已保存的 Token', '仅主密码'],
       ['GET', '/api/cloudflare/zones', '拉取 CF Zone', '汇总已启用 CF 账号下全部 Zone（支持 ?account_id= 筛选）', '仅主密码'],
       ['GET', '/api/domains/status', '域名状态', '全量状态含 enabled/sending，仅主密码', '仅主密码'],
       ['PUT', '/api/domains/{domain}', '启用/停用 + 发件权限', 'body:{"enabled":bool,"sending":bool}；开发件自动启用域名', '仅主密码'],

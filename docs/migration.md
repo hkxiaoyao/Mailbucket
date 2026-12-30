@@ -23,3 +23,10 @@ export MAILGO_BACKUP_DIR="$PWD/snapshot-before"
 每个订阅、完整邮箱、事件和上游 ID 独立确认。旧待投不会转发给新 URL。仅收到 2xx 且确认落盘后跳过，失败指数退避，最长一小时。接收端按 deliveryId 幂等，校验 X-YYDS-Delivery 与正文一致。有 secret 时校验 X-YYDS-Signature 为 sha256= 加 HMAC-SHA256 的十六进制值，输入是 X-YYDS-Timestamp、点号和原始正文。拒绝过旧时间戳。轮换 secret 后更新接收端。
 
 停机时已被上游删除且未入队的邮件不可恢复。成功索引独立于最近 200 条日志，随事件增长。监控文件大小、审计盘和队列积压，接近上限先停写并归档，不可直接清空游标。单实例内存会话、限流窗口和已读缓存会随重启重置。
+
+## Cloudflare Token 加密落盘（`cloudflare.json` v1）
+
+- 后台配置的 Cloudflare API Token 均以主密码（`API_KEY`）经 HKDF-SHA256 派生的每记录独立密钥与 AES-256-GCM 加密后落盘至 `data/cloudflare.json`（权限 `0600`），字段为 `"enc": "v1"`、`"token_enc"`、`"token_hint"`，不再保存明文 `"token"`；环境变量 `CLOUDFLARE_API_TOKEN` 不落盘。
+- **自动迁移**：服务启动及读取 `data/cloudflare.json` 时，如发现旧版明文 `"token"` 记录，会自动加密并原子回写为 `enc: "v1"`；若迁移写入失败将直接报错，不会静默丢失 Token。
+- **主密码变更**：修改 `data/mailbucket.env` 中的 `API_KEY` 后，旧密文不会解出乱码，而是明确返回解密失败（HTTP `409`）。运维可通过管理接口 `POST /api/cloudflare/rekey`（携带 `{"old_master_key": "<旧主密码>"}`）或在控制台「设置 → Cloudflare DNS 账号」点击「用原主密码重新加密」一次性重加密，也可直接「换 Token」重新录入。
+- **回退说明**：若回退到不支持 `enc: "v1"` 的旧版本，需先备份并移除 `data/cloudflare.json`（旧版本无法解密 `token_enc`），随后在旧版本重新录入 Token 或改用 `CLOUDFLARE_API_TOKEN` 环境变量。
